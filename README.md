@@ -91,7 +91,7 @@ Run the application from the terminal using the following syntax:
 
 ## **Core Arguments**
 
-| **Argument &nbsp; &nbsp; &nbsp; &nbsp;** | **Description** |
+| **Argument &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp;** | **Description** |
 | --- | --- |
 | `--path` | **Required.** The source path. Can be used multiple times for multi-source merging. |
 | `--prefix` | **Required.** A unique name for the job batch (names the output `.ps1` files). |
