@@ -17,7 +17,7 @@ It automates the complex chain of **Video Encoding** (NVEnc/HEVC), **Audio Proce
 - **Multi-Source "Assembler" Mode**: Can scan multiple input paths simultaneously (`--path="A/" --path="B/"`) and group files by fuzzy filename matching to merge video from one source with audio/subs from another.
 - **Custom Muxing Engine**: Supports "Passthrough" mode where complex `ffmpeg` mapping logic (maps, dispositions, metadata) is read from a text file and applied to batches of files.
 - **Metadata Editing**: Includes a mode for `mkvpropedit` to perform in-place updates of track flags and titles without full file remuxing.
-- **Intelligent HDR Handling**: Detects HDR10 metadata (Mastering Display Metadata) and automatically configures NVEncC with correct transfer characteristics and color matrices.
+- **Intelligent HDR Handling**: Detects HDR10 metadata (Mastering Display Metadata) and automatically configures NVEncC with correct transfer characteristics and color matrices. Dolby Vision profile/RPU metadata is detected and copied through the encode, so DV survives the transcode.
 - **Smart Audio Logic**: Analyzes source audio streams **per-track**; if the source is already Opus or AAC and matches the target profile (e.g., Opus 2.0 -> Opus 2.0), it defaults to a lossless copy (`.mka`) instead of re-encoding. Supports mixed-format outputs (e.g., copying AC3 commentary while encoding DTS 5.1 to Opus).
 - **Subtitle & Chapter Extraction**: Preserves original chapters and extracts English-language subtitles while filtering out SDH (Hearing Impaired) tracks.
 - **Dynamic Video Spec Selection**: Automatically calculates the appropriate H.265 level (4.1 for 1080p, 5.0 for 4K) based on output resolution.
@@ -114,8 +114,10 @@ Run the application from the terminal using the following syntax:
 | `--bitaud` | (Also `--abitrate`). Sets global target bitrate for Opus audio transcode (e.g., `--bitaud=300k`). |
 | `--bitaud-51` | Overrides target bitrate specifically for 5.1/7.1 channel downmix/encodes (e.g., `--bitaud-51=400k`). |
 | `--bitaud-20` | Overrides target bitrate specifically for stereo/mono channel downmix/encodes (e.g., `--bitaud-20=150k`). |
+| `--bitaud-track` | Per-track Opus bitrate override, keyed to the source stream index shown as `Trk n` in the console (e.g., `--bitaud-track=2:128k`). Accepts comma-separated entries and may be repeated (`--bitaud-track=1:96k,2:128k`). Takes precedence over `--bitaud-20`, `--bitaud`/`--abitrate`, and the automatic source-derived target; ignored for copied tracks. |
 | `--langs` | Comma-separated language codes. Only matching audio tracks are kept and encoded (e.g., `--langs=eng,jpn`). If nothing matches, all tracks are kept with a warning. Default: keep all tracks. |
-| `--default-lang` | Marks the first audio track matching this language as the default track in each output file (e.g., `--default-lang=eng`). In each file, only the first match is flagged. Falls back to the source file's own default flag when unset. |
+| `--default-lang` | Marks the first audio track matching this language as the default track in each output file (e.g., `--default-lang=eng`). In each file, only the first match is flagged. Falls back to the source file's own default flag when unset. Disables the default-audio prompt. |
+| `--prompt-default` | Forces the default-audio prompt even when stdin is not a terminal (e.g. `echo 2 \| ./run.php ... --prompt-default`). Normally the prompt appears automatically only when stdin is a terminal. The chosen track is moved to audio track 1 and flagged default; enter `0` or press Enter to skip. |
 
 <br>
 
@@ -184,14 +186,23 @@ This mode allows you to modify file headers (Default flags, Track Names) in-plac
 - **opus-8-6**: Downmixes 7.1 source and encodes to 5.1 channel Opus at 320Kb VBR (better than AC3 640Kb).
 - **opus-5.1**: Encodes to 5.1 channel Opus at 224Kb.
 - **opus-pans**: Downmixes to stereo at 128Kb with a center channel volume boost.
-- **opus-stereo**: Encodes to 2.0 channel Opus at 100Kb.
+- **opus-mono**: Encodes to 1.0 channel Opus at 64Kb (or the source-derived target). Selected automatically for mono sources under `default`.
+- **opus-stereo**: Encodes to 2.0 channel Opus at 100Kb (or the source-derived target).
 - **copy**: Directly copies the source audio stream (wraps in `.mka` container).
-- **default**: Smart Encode (Opus 5.1 or Stereo depending on source).
+- **default**: Smart Encode (Opus 5.1, stereo, or mono depending on source). For ≤2ch tracks, the target bitrate is derived from the source track.
 
 ### **Smart Copy Notes**
-- If you select `default` or `opus-stereo`, but the source file is **already** in that format (e.g., source is Opus 2.0 and you requested `opus-stereo`), the script will automatically switch to **Copy Mode** to prevent quality loss.
+- If you select `default` or `opus-stereo`, but the source file is **already** in that format (e.g., source is Opus 2.0 and you requested `opus-stereo`), the script will automatically switch to **Copy Mode** to prevent quality loss. The same applies to `opus-mono` with mono Opus sources.
 - Both "upmix" and downmix checks ensure the source and target aren't the same channel layout or trying to increase channels (e.g. 2.0 to 5.1).
+- Mono sources stay mono in automatic mode — the `default` profile selects `opus-mono` instead of forcing a stereo upmix.
+- For auto-encoded ≤2ch tracks, the Opus target is half the source track's bitrate, clamped to 48–96 kbps for mono and 64–192 kbps for stereo. Explicit `--bitaud-20`/`--bitaud`/`--abitrate` values override this, and `--bitaud-track=<source-index>:<bitrate>` overrides everything for a single track. If the container carries no bitrate metadata, it is sampled from the track's packets; if that fails, the fixed defaults (100Kb stereo, 64Kb mono) are used.
 - Similarly, if the source is AAC and the number of channels isn't changing from 5.1 to 2.0 -- then **Copy Mode** is used. This is due to the performance of AAC and Opus being comparable for little yielded improvement in compression.
+
+### **Default Audio Selection**
+- When none of the kept audio tracks is flagged default, an interactive run prompts for one. The chosen track is moved to the first audio position and flagged default; the remaining tracks keep their source order.
+- Processing lines are printed in output order and prefixed with the output audio position (`Out 1: Trk 2 ...`). The `Trk` number remains the source stream index used by `--bitaud-track`.
+- The prompt appears only when stdin is a terminal, so piped/automated runs are unaffected. Use `--prompt-default` to force it (and pipe a selection if desired). Enter `0` or press Enter to skip.
+- `--default-lang` and any source default flag suppress the prompt. In interactive mode, files with a single kept audio track are flagged default without asking.
 
 <br>
 

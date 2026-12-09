@@ -5,6 +5,7 @@ class Probe
     // Returns: [
     //    'width', 'height', 'video_codec', 'is_hdr', 'hdr_mastering', 'primaries',
     //    'chroma_location', 'color_transfer', 'color_space', 'max_cll', 'max_fall',
+    //    'dv_profile', 'dv_rpu_present', 'dv_el_present', 'dv_bl_compat',
     //    'audio_codec', 'audio_channels', // (Legacy/Main track info)
     //    'audio_tracks' => [], // (List of all audio streams)
     //    'subtitles' => [],
@@ -50,6 +51,10 @@ class Probe
         $colorSpace = null;
         $videoCodec = 'unknown';
         $videoLang = null;
+        $dvProfile = null;
+        $dvRpuPresent = false;
+        $dvElPresent = false;
+        $dvBlCompat = null;
 
         $audioTracks = []; // Collection for all audio streams
         $subtitles = [];
@@ -94,6 +99,22 @@ class Probe
                             $videoCodec = $stream->codec_name ?? 'unknown';
                             $vTags = $stream->tags ?? null;
                             $videoLang = $getTag($vTags, 'language');
+
+                            // Dolby Vision configuration record (exposed by ffprobe for both
+                            // MKV BlockAdditionMapping and MP4 dvcC/dvvC).
+                            if (!empty($stream->side_data_list)) {
+                                foreach ($stream->side_data_list as $sd) {
+                                    if (($sd->side_data_type ?? '') === 'DOVI configuration record') {
+                                        $dvProfile = intval($sd->dv_profile ?? 0);
+                                        $dvRpuPresent = !empty($sd->rpu_present_flag);
+                                        $dvElPresent = !empty($sd->el_present_flag);
+                                        $dvBlCompat = isset($sd->dv_bl_signal_compatibility_id)
+                                            ? intval($sd->dv_bl_signal_compatibility_id)
+                                            : null;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -107,10 +128,24 @@ class Probe
                         $isDefault = isset($disp->default) ? $disp->default : 0;
                         $isForced  = isset($disp->forced) ? $disp->forced : 0;
 
+                        // Per-track bitrate: ffprobe reports it when the container has
+                        // statistics tags (mkvmerge's BPS). Fall back to the BPS tag.
+                        $bitRate = null;
+                        if (isset($stream->bit_rate) && is_numeric($stream->bit_rate)) {
+                            $bitRate = intval($stream->bit_rate);
+                        }
+                        if ($bitRate === null) {
+                            $bpsTag = $getTag($tags, 'BPS');
+                            if (is_numeric($bpsTag)) {
+                                $bitRate = intval($bpsTag);
+                            }
+                        }
+
                         $audioTracks[] = [
                             'index'    => $stream->index,
                             'codec'    => $stream->codec_name ?? 'opus',
                             'channels' => intval($stream->channels ?? 0),
+                            'bit_rate' => $bitRate,
                             'lang'     => $lang,
                             'title'    => $title,
                             'default'  => $isDefault,
@@ -190,6 +225,10 @@ class Probe
             'color_space'    => $colorSpace,
             'max_cll'        => $maxCll,
             'max_fall'       => $maxFall,
+            'dv_profile'     => $dvProfile,
+            'dv_rpu_present' => $dvRpuPresent,
+            'dv_el_present'  => $dvElPresent,
+            'dv_bl_compat'   => $dvBlCompat,
 
             // Legacy Keys (For current BatchEncoder compatibility)
             'audio_codec'    => $legacyAudioCodec,

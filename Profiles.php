@@ -9,7 +9,7 @@ class Profiles
      */
     private static function formatVideoExtraArgs($args, $handledKeys = [])
     {
-        $audioKeys = ['abitrate', 'bitaud'];
+        $audioKeys = ['abitrate', 'bitaud', 'bitaud-20', 'bitaud-51', 'bitaud-track'];
         $exclude = array_merge($handledKeys, $audioKeys);
 
         $extraStr = "";
@@ -81,6 +81,10 @@ class Profiles
             'opus-pans' => function ($args) {
                 $ab = $args['bitaud-20'] ?? $args['abitrate'] ?? $args['bitaud'] ?? '128k';
                 return "-c:a libopus -b:a $ab " . '-af "volume=1.65,pan=stereo|FL=0.5*FC+0.707*FL+0.707*BL+0.5*LFE|FR=0.5*FC+0.707*FR+0.707*BR+0.5*LFE"';
+            },
+            'opus-mono' => function ($args) {
+                $ab = $args['bitaud-20'] ?? $args['abitrate'] ?? $args['bitaud'] ?? '64k';
+                return "-c:a libopus -b:a $ab -ac 1";
             },
             'opus-stereo' => function ($args) {
                 $ab = $args['bitaud-20'] ?? $args['abitrate'] ?? $args['bitaud'] ?? '100k';
