@@ -17,7 +17,7 @@ class BatchEncoder
     // Track Selection Inputs
     private $audioLangs = [];  // e.g. ['eng', 'jpn']
     private $defaultLang = ""; // e.g. 'eng'
-    private $audioTrackBitrates = []; // Per-track overrides: source stream index => bitrate
+    private $audioTrackBitrates = []; // Per-track overrides: source stream index => bitrate|copy
     private $forcePromptDefault = false; // --prompt-default: prompt even without a TTY
 
     // Paths
@@ -48,7 +48,7 @@ class BatchEncoder
         '--custom-props' => '--custom-props="props.txt"',
         '--langs'        => '--langs=eng,jpn',
         '--default-lang' => '--default-lang=eng',
-        '--bitaud-track' => '--bitaud-track=2:128k',
+        '--audio-track' => '--audio-track=2:128k',
         '--out-path'     => '--out-path="R:/temp-stuff/_encodes/"',
         '--job-path'     => '--job-path="./output/"',
         '--video'        => '--video=2pass',
@@ -225,12 +225,12 @@ class BatchEncoder
             elseif (str_starts_with($arg, '--default-lang=')) {
                 $this->defaultLang = strtolower(substr($arg, 15));
             }
-            // Per-track Opus bitrate overrides, keyed by source stream index.
+            // Per-track audio overrides, keyed by source stream index.
             // array_replace (not array_merge) so integer track indexes are preserved.
-            elseif (str_starts_with($arg, '--bitaud-track=')) {
+            elseif (str_starts_with($arg, '--audio-track=')) {
                 $this->audioTrackBitrates = array_replace(
                     $this->audioTrackBitrates,
-                    $this->parseTrackBitrates(substr($arg, 15)),
+                    $this->parseTrackBitrates(substr($arg, 14)),
                 );
             } elseif (str_starts_with($arg, '--out-path=')) {
                 // User override for Work Path -> Force Dir
@@ -287,8 +287,9 @@ class BatchEncoder
     }
 
     /**
-     * HELPER: Parses --bitaud-track values: comma-separated "<source-index>:<bitrate>"
-     * entries (e.g. "2:128k,3:96k"). Later entries for the same index win.
+     * HELPER: Parses --audio-track values: comma-separated
+     * "<source-index>:<bitrate|copy>" entries (e.g. "1:copy,2:128k").
+     * Later entries for the same index win.
      */
     private function parseTrackBitrates($raw)
     {
@@ -298,16 +299,16 @@ class BatchEncoder
             if ($pair === '') {
                 continue;
             }
-            if (!preg_match('/^(\d+):([0-9]+(?:\.[0-9]+)?[kKmM]?)$/', $pair, $m)) {
+            if (!preg_match('/^(\d+):(copy|[0-9]+(?:\.[0-9]+)?[kKmM]?)$/i', $pair, $m)) {
                 throw new Exception(
-                    "Invalid --bitaud-track entry '{$pair}'. " .
-                    "Expected <track-index>:<bitrate>, e.g. --bitaud-track=2:128k",
+                    "Invalid --audio-track entry '{$pair}'. " .
+                    "Expected <track-index>:<bitrate|copy>, e.g. --audio-track=2:128k or 1:copy",
                 );
             }
-            $parsed[intval($m[1])] = $m[2];
+            $parsed[intval($m[1])] = strcasecmp($m[2], 'copy') === 0 ? 'copy' : $m[2];
         }
         if (empty($parsed)) {
-            throw new Exception("--bitaud-track requires at least one <track-index>:<bitrate> entry.");
+            throw new Exception("--audio-track requires at least one <track-index>:<bitrate|copy> entry.");
         }
         return $parsed;
     }
@@ -730,7 +731,7 @@ class BatchEncoder
 
         $maxLength = 80;
 
-        // Track which --bitaud-track indexes actually matched a track in this run.
+        // Track which --audio-track indexes actually matched a track in this run.
         $usedTrackBitrates = [];
 
         foreach ($files as $cleanPath) {
@@ -963,9 +964,14 @@ class BatchEncoder
                 // 2. Smart Logic for THIS Track
                 $activeProfile = $this->audioProfileKey;
                 $isAutoBitrateProfile = false;
+                $trackOverride = $this->audioTrackBitrates[$track['index']] ?? null;
 
+                // A per-track "copy" override bypasses the profile and the smart-copy rules.
+                if ($trackOverride === 'copy') {
+                    $activeProfile = 'copy';
+                }
                 // SANITY CHECK: Prevent upmixing Stereo to 5.1 (opus-8-6)
-                if ($activeProfile === 'opus-8-6' && $trackCh <= 2) {
+                elseif ($activeProfile === 'opus-8-6' && $trackCh <= 2) {
                     $activeProfile = $trackCh === 1 ? 'opus-mono' : 'opus-stereo';
                     $isAutoBitrateProfile = true;
                     echo "    [Smart Audio]: Profile 'opus-8-6' selected but source is <= 2ch. Switching to '{$activeProfile}'.\n";
@@ -1009,7 +1015,7 @@ class BatchEncoder
                     }
                 } elseif ($activeProfile === 'aac-opus' && $trackCodec === 'aac') {
                     echo "    [Smart Audio]: Source is AAC. Forced converting to Opus.\n";
-                } elseif ($trackCodec === 'aac') {
+                } elseif ($trackCodec === 'aac' && $trackOverride !== 'copy') {
                     // Rule: Copy AAC unless downmixing (5.1->Stereo OR 7.1->5.1)
                     $isDownmix = (($trackCh > 2) && ($activeProfile === 'opus-stereo' || $activeProfile === 'opus-pans'))
                               || (($trackCh > 6) && ($activeProfile === 'opus-8-6'));
@@ -1028,17 +1034,19 @@ class BatchEncoder
                 if ($activeProfile === 'copy') {
                     $trackOpts = '-c:a copy';
                     echo "      Out {$outPos}: Trk {$track['index']} ($trackCodec {$trackCh}ch{$srcRateDisplay}) -> Copy\n";
-                    if (isset($this->audioTrackBitrates[$track['index']])) {
+                    if ($trackOverride === 'copy') {
                         $usedTrackBitrates[$track['index']] = true;
-                        echo "        Note: --bitaud-track ignored (source track is copied).\n";
+                        echo "        Note: Copy forced by --audio-track.\n";
+                    } elseif ($trackOverride !== null) {
+                        $usedTrackBitrates[$track['index']] = true;
+                        echo "        Note: --audio-track bitrate ignored (source track is copied).\n";
                     }
                 } else {
                     $profileArgs = $this->extraArgs;
                     $hasBitrateOverride = isset($this->extraArgs['bitaud-20'])
                         || isset($this->extraArgs['abitrate'])
                         || isset($this->extraArgs['bitaud']);
-                    $trackBitrate = $this->audioTrackBitrates[$track['index']] ?? null;
-                    if ($isAutoBitrateProfile && !$hasBitrateOverride && $trackBitrate === null) {
+                    if ($isAutoBitrateProfile && !$hasBitrateOverride && $trackOverride === null) {
                         // Half the source bitrate, clamped per channel count: low-bitrate
                         // sources are not upcoded, high-bitrate ones buy a better encode.
                         $profileArgs['bitaud-20'] = $this->formatOpusBitrate(
@@ -1054,10 +1062,10 @@ class BatchEncoder
                         $trackOpts = $this->finalAudOptions;
                     }
 
-                    if ($trackBitrate !== null) {
+                    if ($trackOverride !== null) {
                         // Enforce the override on the resolved command so it also applies
                         // to static profiles (e.g. `default`) that ignore dynamic args.
-                        $trackOpts = preg_replace('/-b:a\s+\S+/', '-b:a ' . $trackBitrate, $trackOpts, 1);
+                        $trackOpts = preg_replace('/-b:a\s+\S+/', '-b:a ' . $trackOverride, $trackOpts, 1);
                         $usedTrackBitrates[$track['index']] = true;
                     }
 
@@ -1374,7 +1382,7 @@ class BatchEncoder
         }
 
         foreach (array_diff_key($this->audioTrackBitrates, $usedTrackBitrates) as $index => $bitrate) {
-            echo "Warning: --bitaud-track={$index}:{$bitrate} matched no audio track in this run.\n";
+            echo "Warning: --audio-track={$index}:{$bitrate} matched no audio track in this run.\n";
         }
 
         echo "\nDone. Created:\n";

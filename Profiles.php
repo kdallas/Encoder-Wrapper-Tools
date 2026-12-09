@@ -9,7 +9,7 @@ class Profiles
      */
     private static function formatVideoExtraArgs($args, $handledKeys = [])
     {
-        $audioKeys = ['abitrate', 'bitaud', 'bitaud-20', 'bitaud-51', 'bitaud-track'];
+        $audioKeys = ['abitrate', 'bitaud', 'bitaud-20', 'bitaud-51', 'audio-track'];
         $exclude = array_merge($handledKeys, $audioKeys);
 
         $extraStr = "";
