@@ -48,7 +48,7 @@ class BatchEncoder
         '--custom-props' => '--custom-props="props.txt"',
         '--langs'        => '--langs=eng,jpn',
         '--default-lang' => '--default-lang=eng',
-        '--audio-track' => '--audio-track=2:128k',
+        '--audio-track'  => '--audio-track=2:128k',
         '--out-path'     => '--out-path="R:/temp-stuff/_encodes/"',
         '--job-path'     => '--job-path="./output/"',
         '--video'        => '--video=2pass',
@@ -301,8 +301,8 @@ class BatchEncoder
             }
             if (!preg_match('/^(\d+):(copy|[0-9]+(?:\.[0-9]+)?[kKmM]?)$/i', $pair, $m)) {
                 throw new Exception(
-                    "Invalid --audio-track entry '{$pair}'. " .
-                    "Expected <track-index>:<bitrate|copy>, e.g. --audio-track=2:128k or 1:copy",
+                    "Invalid --audio-track entry '{$pair}'. "
+                    . "Expected <track-index>:<bitrate|copy>, e.g. --audio-track=2:128k or 1:copy",
                 );
             }
             $parsed[intval($m[1])] = strcasecmp($m[2], 'copy') === 0 ? 'copy' : $m[2];
