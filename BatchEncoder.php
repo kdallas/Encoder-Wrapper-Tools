@@ -17,6 +17,8 @@ class BatchEncoder
     // Track Selection Inputs
     private $audioLangs = [];  // e.g. ['eng', 'jpn']
     private $defaultLang = ""; // e.g. 'eng'
+    private $audioTrackBitrates = []; // Per-track overrides: source stream index => bitrate
+    private $forcePromptDefault = false; // --prompt-default: prompt even without a TTY
 
     // Paths
     private $wrkPath = ""; // Destination for .h265/.opus/.mkv files
@@ -46,6 +48,7 @@ class BatchEncoder
         '--custom-props' => '--custom-props="props.txt"',
         '--langs'        => '--langs=eng,jpn',
         '--default-lang' => '--default-lang=eng',
+        '--bitaud-track' => '--bitaud-track=2:128k',
         '--out-path'     => '--out-path="R:/temp-stuff/_encodes/"',
         '--job-path'     => '--job-path="./output/"',
         '--video'        => '--video=2pass',
@@ -221,6 +224,14 @@ class BatchEncoder
             // Default Lang Selection
             elseif (str_starts_with($arg, '--default-lang=')) {
                 $this->defaultLang = strtolower(substr($arg, 15));
+            }
+            // Per-track Opus bitrate overrides, keyed by source stream index.
+            // array_replace (not array_merge) so integer track indexes are preserved.
+            elseif (str_starts_with($arg, '--bitaud-track=')) {
+                $this->audioTrackBitrates = array_replace(
+                    $this->audioTrackBitrates,
+                    $this->parseTrackBitrates(substr($arg, 15)),
+                );
             } elseif (str_starts_with($arg, '--out-path=')) {
                 // User override for Work Path -> Force Dir
                 $this->wrkPath = $this->sanitizePath(substr($arg, 11), true);
@@ -246,6 +257,8 @@ class BatchEncoder
                 $this->vidOnly = true;
             } elseif ($arg === '--aud-only') {
                 $this->audOnly = true;
+            } elseif ($arg === '--prompt-default') {
+                $this->forcePromptDefault = true;
             } elseif ($arg === '--recursive') {
                 $this->recursive = true;
             } elseif (isset(self::VALUE_FLAGS[$arg])) {
@@ -271,6 +284,84 @@ class BatchEncoder
         }
         $bytes = (float) $m[1] * (strtolower($m[2]) === 'gb' ? 1024 ** 3 : 1024 ** 2);
         return (int) round($bytes);
+    }
+
+    /**
+     * HELPER: Parses --bitaud-track values: comma-separated "<source-index>:<bitrate>"
+     * entries (e.g. "2:128k,3:96k"). Later entries for the same index win.
+     */
+    private function parseTrackBitrates($raw)
+    {
+        $parsed = [];
+        foreach (explode(',', $raw) as $pair) {
+            $pair = trim($pair);
+            if ($pair === '') {
+                continue;
+            }
+            if (!preg_match('/^(\d+):([0-9]+(?:\.[0-9]+)?[kKmM]?)$/', $pair, $m)) {
+                throw new Exception(
+                    "Invalid --bitaud-track entry '{$pair}'. " .
+                    "Expected <track-index>:<bitrate>, e.g. --bitaud-track=2:128k",
+                );
+            }
+            $parsed[intval($m[1])] = $m[2];
+        }
+        if (empty($parsed)) {
+            throw new Exception("--bitaud-track requires at least one <track-index>:<bitrate> entry.");
+        }
+        return $parsed;
+    }
+
+    /**
+     * Prompts for a default audio track when the source flags none. Only runs when
+     * stdin is a terminal unless --prompt-default is passed. Returns the selected
+     * source stream index, or null to keep the current order and flags.
+     */
+    private function promptForDefaultAudio($fileName, $keepTracks)
+    {
+        if (empty($keepTracks) || $this->defaultLang !== "") {
+            return null;
+        }
+        foreach ($keepTracks as $track) {
+            if (!empty($track['default'])) {
+                return null;
+            }
+        }
+
+        $interactive = defined('STDIN') && function_exists('stream_isatty') && stream_isatty(STDIN);
+        if (!$interactive && !$this->forcePromptDefault) {
+            return null;
+        }
+
+        // With a single kept track there is no choice to make.
+        if (count($keepTracks) === 1) {
+            return $keepTracks[0]['index'];
+        }
+
+        echo "  [Default Audio]: No default audio track is set for {$fileName}:\n";
+        foreach ($keepTracks as $track) {
+            $rate = !empty($track['bit_rate']) ? ' @' . round($track['bit_rate'] / 1000) . 'kbps' : '';
+            $title = !empty($track['title']) ? ' - ' . $track['title'] : '';
+            echo "      Trk {$track['index']} ({$track['codec']} {$track['channels']}ch{$rate}){$title}\n";
+        }
+        echo "    Select the track to make default and first (0/Enter to skip): ";
+
+        while (($line = fgets(STDIN)) !== false) {
+            $choice = trim($line);
+            if ($choice === '' || $choice === '0') {
+                echo "    Skipped; no default audio track will be set.\n";
+                return null;
+            }
+            foreach ($keepTracks as $track) {
+                if ((string) $track['index'] === $choice) {
+                    return $track['index'];
+                }
+            }
+            echo "    Invalid selection '{$choice}'. Enter a Trk number above, or 0 to skip: ";
+        }
+
+        echo "\n    Input closed; no default audio track will be set.\n";
+        return null;
     }
 
     /**
@@ -639,6 +730,9 @@ class BatchEncoder
 
         $maxLength = 80;
 
+        // Track which --bitaud-track indexes actually matched a track in this run.
+        $usedTrackBitrates = [];
+
         foreach ($files as $cleanPath) {
             // $cleanPath is guaranteed to be C:/Path/to/file.mkv
             $fileName = basename($cleanPath);
@@ -666,8 +760,13 @@ class BatchEncoder
                     'width'          => 1920,
                     'height'         => 1080,
                     'primaries'      => null,
+                    'color_transfer' => null,
                     'is_hdr'         => false,
                     'has_chapters'   => false,
+                    'dv_profile'     => null,
+                    'dv_rpu_present' => false,
+                    'dv_el_present'  => false,
+                    'dv_bl_compat'   => null,
                     'audio_codec'    => 'opus',
                     'audio_channels' => 0,
                     'audio_tracks'   => [], // Ensure array exists
@@ -685,6 +784,12 @@ class BatchEncoder
                 }
             } else {
                 echo "    HDR:   No\n";
+            }
+            if (isset($probeData['dv_profile']) && $probeData['dv_profile'] !== null) {
+                $dvCompat = $probeData['dv_bl_compat'] ?? null;
+                $dvLabel = $probeData['dv_profile'] . ($dvCompat !== null ? '.' . $dvCompat : '');
+                $dvRpu = !empty($probeData['dv_rpu_present']) ? ' (RPU)' : '';
+                echo "    DV:    Profile {$dvLabel}{$dvRpu}\n";
             }
             if (!empty($probeData['chroma_location'])) {
                 echo "    Chroma: {$probeData['chroma_location']}\n";
@@ -716,9 +821,37 @@ class BatchEncoder
             }
             // ----------------------------------------
 
+            // --- DEFAULT AUDIO SELECTION ---
+            // If the source flags no default among the kept tracks, offer to pick one.
+            // The chosen track moves to the first audio position. Skipped silently when
+            // run non-interactively unless --prompt-default was passed.
+            $forcedDefaultIndex = null;
+            $audioReordered = false;
+            $selectedDefault = $this->promptForDefaultAudio($fileName, $keepTracks);
+            if ($selectedDefault !== null) {
+                $forcedDefaultIndex = $selectedDefault;
+                if ($keepTracks[0]['index'] !== $selectedDefault) {
+                    $audioReordered = true;
+                    $ordered = [];
+                    foreach ($keepTracks as $track) {
+                        if ($track['index'] === $selectedDefault) {
+                            $ordered[] = $track;
+                        }
+                    }
+                    foreach ($keepTracks as $track) {
+                        if ($track['index'] !== $selectedDefault) {
+                            $ordered[] = $track;
+                        }
+                    }
+                    $keepTracks = $ordered;
+                }
+                echo "  [Default Audio]: Trk {$selectedDefault} will be audio track 1 and default.\n";
+            }
+
             // --- SUBTITLE & CHAPTER LOGIC ---
             $subJobs = "";
             $mkvSubInputs = ""; // mkvmerge per-file options + path, one entry per subtitle
+            $subInputCount = 0; // Number of subtitle inputs, for --track-order
             $subClean  = "";
 
             // Chapters need no mapping: mkvmerge carries them from whichever input holds
@@ -762,6 +895,7 @@ class BatchEncoder
                         $sub['lang'],
                         $this->toWinPath($subOut),
                     );
+                    $subInputCount++;
                     $subClean  .= sprintf('Remove-Item "%s"' . "\n", $this->toWinPath($subOut));
 
                     echo "  [Subtitle]: Keeping Track {$sub['index']} ({$sub['lang']}" . ($sub['forced'] ? ' Forced' : '') . ")\n";
@@ -795,10 +929,10 @@ class BatchEncoder
             foreach ($keepTracks as $track) {
                 $audMapStr .= " -map 0:{$track['index']}";
 
-                // 1. Fetch exact codec and channels for THIS specific track
+                // 1. Fetch exact codec, channels and bitrate for THIS specific track
                 // FIX: Removed "0:" from the stream specifier
                 $probeCmd = sprintf(
-                    '%s -v error -select_streams %d -show_entries stream=codec_name,channels -of csv=p=0 "%s"',
+                    '%s -v error -select_streams %d -show_entries stream=codec_name,channels,bit_rate -of csv=p=0 "%s"',
                     $this->toWinPath(Config::get('FFPROBE')),
                     $track['index'],
                     $this->toWinPath($cleanPath),
@@ -809,19 +943,32 @@ class BatchEncoder
 
                 $trackCodec = $srcCodec; // fallback
                 $trackCh = $srcCh;       // fallback
+                $srcBps = isset($track['bit_rate']) && $track['bit_rate'] > 0
+                    ? intval($track['bit_rate'])
+                    : null;
                 if (!empty($probeOutput) && strpos($probeOutput[0], ',') !== false) {
-                    list($tc, $tch) = explode(',', $probeOutput[0]);
-                    $trackCodec = strtolower(trim($tc));
-                    $trackCh = intval(trim($tch));
+                    $parts = explode(',', $probeOutput[0]);
+                    $trackCodec = strtolower(trim($parts[0]));
+                    $trackCh = intval(trim($parts[1] ?? 0));
+                    if ($srcBps === null && isset($parts[2]) && is_numeric(trim($parts[2]))) {
+                        $srcBps = intval(trim($parts[2]));
+                    }
                 }
+                // Containers without statistics tags may report N/A; sample packets once.
+                if ($srcBps === null && $trackCh > 0 && $trackCh <= 2) {
+                    $srcBps = $this->estimateAudioBitrate($cleanPath, $track['index']);
+                }
+                $srcRateDisplay = !empty($srcBps) ? " @" . round($srcBps / 1000) . "kbps" : "";
 
                 // 2. Smart Logic for THIS Track
                 $activeProfile = $this->audioProfileKey;
+                $isAutoBitrateProfile = false;
 
                 // SANITY CHECK: Prevent upmixing Stereo to 5.1 (opus-8-6)
                 if ($activeProfile === 'opus-8-6' && $trackCh <= 2) {
-                    echo "    [Smart Audio]: Profile 'opus-8-6' selected but source is <= 2ch. Switching to 'opus-stereo'.\n";
-                    $activeProfile = 'opus-stereo';
+                    $activeProfile = $trackCh === 1 ? 'opus-mono' : 'opus-stereo';
+                    $isAutoBitrateProfile = true;
+                    echo "    [Smart Audio]: Profile 'opus-8-6' selected but source is <= 2ch. Switching to '{$activeProfile}'.\n";
                 }
                 // Default handling for exactly 6 channels (5.1)
                 elseif ($activeProfile === 'default' && $trackCh === 6) {
@@ -833,10 +980,12 @@ class BatchEncoder
                     echo "    [Smart Audio]: 7.1ch+ Source detected on 'default'. Switching to 'opus-8-6' downmix.\n";
                     $activeProfile = 'opus-8-6';
                 }
-                // Explicitly route stereo (or mono) to opus-stereo when using 'default'
+                // Route <= 2ch to the matching Opus profile when using 'default'. Mono stays
+                // mono; forcing -ac 2 on a 1.0 source only doubles the bitrate for nothing.
                 elseif ($activeProfile === 'default' && $trackCh <= 2) {
-                    echo "    [Smart Audio]: <= 2ch Source detected on 'default'. Switching to 'opus-stereo'.\n";
-                    $activeProfile = 'opus-stereo';
+                    $activeProfile = $trackCh === 1 ? 'opus-mono' : 'opus-stereo';
+                    $isAutoBitrateProfile = true;
+                    echo "    [Smart Audio]: <= 2ch Source detected on 'default'. Switching to '{$activeProfile}'.\n";
                 }
 
                 if ($trackCodec === 'opus') {
@@ -850,6 +999,9 @@ class BatchEncoder
                     } elseif ($activeProfile === 'opus-stereo' && $trackCh === 2) {
                         $activeProfile = 'copy';
                         echo "    [Smart Audio]: Source is Opus Stereo. Switched to Copy.\n";
+                    } elseif ($activeProfile === 'opus-mono' && $trackCh === 1) {
+                        $activeProfile = 'copy';
+                        echo "    [Smart Audio]: Source is Opus Mono. Switched to Copy.\n";
                     } elseif ($activeProfile === 'opus-pans' && $trackCh === 2) {
                         // Pans profile is usually for downmixing. If source is already stereo, we copy.
                         $activeProfile = 'copy';
@@ -872,16 +1024,41 @@ class BatchEncoder
 
                 // 3. Resolve Arguments
                 $trackOpts = "";
+                $outPos = $outAudIndex + 1; // 1-based position in the output audio order
                 if ($activeProfile === 'copy') {
                     $trackOpts = '-c:a copy';
-                    echo "      Trk {$track['index']} ($trackCodec {$trackCh}ch) -> Copy\n";
+                    echo "      Out {$outPos}: Trk {$track['index']} ($trackCodec {$trackCh}ch{$srcRateDisplay}) -> Copy\n";
+                    if (isset($this->audioTrackBitrates[$track['index']])) {
+                        $usedTrackBitrates[$track['index']] = true;
+                        echo "        Note: --bitaud-track ignored (source track is copied).\n";
+                    }
                 } else {
+                    $profileArgs = $this->extraArgs;
+                    $hasBitrateOverride = isset($this->extraArgs['bitaud-20'])
+                        || isset($this->extraArgs['abitrate'])
+                        || isset($this->extraArgs['bitaud']);
+                    $trackBitrate = $this->audioTrackBitrates[$track['index']] ?? null;
+                    if ($isAutoBitrateProfile && !$hasBitrateOverride && $trackBitrate === null) {
+                        // Half the source bitrate, clamped per channel count: low-bitrate
+                        // sources are not upcoded, high-bitrate ones buy a better encode.
+                        $profileArgs['bitaud-20'] = $this->formatOpusBitrate(
+                            $this->targetOpusBitrate($trackCh, $srcBps),
+                        );
+                    }
+
                     $freshProfiles = Profiles::getAudio();
                     if (isset($freshProfiles[$activeProfile])) {
                         $raw = $freshProfiles[$activeProfile];
-                        $trackOpts = is_callable($raw) ? $raw($this->extraArgs) : $raw;
+                        $trackOpts = is_callable($raw) ? $raw($profileArgs) : $raw;
                     } else {
                         $trackOpts = $this->finalAudOptions;
+                    }
+
+                    if ($trackBitrate !== null) {
+                        // Enforce the override on the resolved command so it also applies
+                        // to static profiles (e.g. `default`) that ignore dynamic args.
+                        $trackOpts = preg_replace('/-b:a\s+\S+/', '-b:a ' . $trackBitrate, $trackOpts, 1);
+                        $usedTrackBitrates[$track['index']] = true;
                     }
 
                     // Extract bitrate for display purposes
@@ -890,7 +1067,11 @@ class BatchEncoder
                         $bitrateDisplay = " @" . strtoupper($matches[1]) . "bps";
                     }
 
-                    echo "      Trk {$track['index']} ($trackCodec {$trackCh}ch) -> Encode ($activeProfile{$bitrateDisplay})\n";
+                    echo "      Out {$outPos}: Trk {$track['index']} ($trackCodec {$trackCh}ch{$srcRateDisplay}) -> Encode ($activeProfile{$bitrateDisplay})\n";
+                }
+
+                if (!empty($track['title'])) {
+                    echo "        Title: {$track['title']}\n";
                 }
 
                 // 4. Inject Stream Specifiers
@@ -905,7 +1086,10 @@ class BatchEncoder
 
                 // 5. Flags / Disposition
                 $isDef = 0;
-                if ($defaultLangPending !== "") {
+                if ($forcedDefaultIndex !== null) {
+                    // The track chosen (or auto-picked) in the default-audio prompt.
+                    $isDef = ($track['index'] === $forcedDefaultIndex) ? 1 : 0;
+                } elseif ($defaultLangPending !== "") {
                     if (strtolower($track['lang']) === $defaultLangPending) {
                         $isDef = 1;
                         $defaultLangPending = ""; // Only flag the first matching track per file
@@ -950,14 +1134,34 @@ class BatchEncoder
             $hdrParams   = "";
             $chromaParams = "";
             $cllParams   = "";
+            $dvParams    = "";
 
             // Chroma location (applies to both HDR and SDR)
             if (!empty($probeData['chroma_location'])) {
                 $chromaParams = "--chromaloc " . $probeData['chroma_location'];
             }
 
-            if ($probeData['is_hdr']) {
-                $colorParams = "--transfer smpte2084 --colorprim bt2020 --colormatrix bt2020nc";
+            // Dolby Vision: copy the DOVI configuration record and RPU into the encode.
+            // NVEncC needs libdovi for this; mkvmerge then writes the dvcC record from the
+            // encoded HEVC. Without these flags DV is silently downgraded to HDR10.
+            if (!empty($probeData['dv_profile'])) {
+                // NVEncC outputs BL+RPU only. Profile 7's enhancement layer cannot be
+                // re-encoded, so signal 8.1 (HDR10-compatible BL+RPU) instead of copying 7.
+                $dvProfileArg = intval($probeData['dv_profile']) === 7 ? '8.1' : 'copy';
+                $dvParams = "--dolby-vision-profile {$dvProfileArg}";
+                if (!empty($probeData['dv_rpu_present'])) {
+                    $dvParams .= " --dolby-vision-rpu copy";
+                }
+            }
+
+            $isHlg = strtolower($probeData['color_transfer'] ?? '') === 'arib-std-b67'
+                || (($probeData['dv_bl_compat'] ?? null) === 4);
+            // P8.2 carries an SDR base layer; its VUI must stay SDR, not BT.2020/PQ.
+            $dvSdr = !empty($probeData['dv_profile']) && (($probeData['dv_bl_compat'] ?? null) === 2);
+
+            if ($probeData['is_hdr'] && !$dvSdr) {
+                $transfer = $isHlg ? 'arib-std-b67' : 'smpte2084';
+                $colorParams = "--transfer {$transfer} --colorprim bt2020 --colormatrix bt2020nc";
                 if (!empty($probeData['hdr_mastering'])) {
                     $hdrParams = '--master-display "' . $probeData['hdr_mastering'] . '"';
                 }
@@ -966,6 +1170,12 @@ class BatchEncoder
                     $cllParams = "--max-cll {$probeData['max_cll']},{$fall}";
                 }
                 echo "  [Auto-Spec]: Detected HDR. Using BT.2020 color matrix.\n";
+            } elseif (!empty($probeData['dv_profile']) && !$dvSdr) {
+                // DV without HDR10 mastering metadata (e.g. profile 5): keep the stream's
+                // transfer characteristics so the copied RPU stays valid.
+                $transfer = $isHlg ? 'arib-std-b67' : 'smpte2084';
+                $colorParams = "--transfer {$transfer} --colorprim bt2020 --colormatrix bt2020nc";
+                echo "  [Auto-Spec]: Dolby Vision detected. Using BT.2020 color matrix.\n";
             } else {
                 if ($probeData['primaries'] === 'bt709') {
                     $colorParams = "--transfer bt709 --colorprim bt709 --colormatrix bt709";
@@ -981,7 +1191,7 @@ class BatchEncoder
             $outAud = $this->wrkPath . $this->swapExt($fileName, $audioExt);
             $finMkv = $this->wrkPath . $this->swapExt($fileName, 'mkv');
 
-            $currentVidOptions = trim(preg_replace('/\s+/', ' ', $this->finalVidOptions . " $colorParams $hdrParams $chromaParams $cllParams"));
+            $currentVidOptions = trim(preg_replace('/\s+/', ' ', $this->finalVidOptions . " $colorParams $hdrParams $chromaParams $cllParams $dvParams"));
 
             // Format Commands (Use toWinPath() here for the Batch File content)
 
@@ -1036,14 +1246,21 @@ class BatchEncoder
             // Video language (raw HEVC carries none, so default to und like ffmpeg did)
             $videoLangArg = !empty($probeData['video_lang']) ? $probeData['video_lang'] : 'und';
 
+            // Selected source audio IDs when audio is passed through. An empty selection
+            // (probe failure) omits --audio-tracks so the source contributes all audio.
+            $audSelArg = ($isAudPassthrough && !empty($audPassTracks))
+                ? ' --audio-tracks ' . implode(',', $audPassTracks)
+                : '';
+
             // 1. Video Input
             if ($isVideoCopy) {
                 // Source File: provides video, plus chapters and attachments. When the audio
                 // is also coming from the source (--video=copy with --aud-only) the file is
                 // opened once rather than twice, which is what the ffmpeg path did.
                 $mkvInputs .= sprintf(
-                    ' %s --default-track-flag 0:1 --language 0:%s%s "%s"',
+                    ' %s%s --default-track-flag 0:1 --language 0:%s%s "%s"',
                     $isAudPassthrough ? '-S' : '-A -S',
+                    $isAudPassthrough ? $audSelArg : '',
                     $videoLangArg,
                     $isAudPassthrough ? $audPassMkvOpts : '',
                     $this->toWinPath($cleanPath),
@@ -1061,9 +1278,8 @@ class BatchEncoder
             if ($isAudPassthrough) {
                 if (!$isVideoCopy) {
                     // Source File: audio taken directly from the original, per keepTracks.
-                    // An empty selection (probe failure) omits --audio-tracks so the source
-                    // contributes all of its audio, matching the old -map 1:a fallback.
-                    $audSelArg = empty($audPassTracks) ? '' : ' --audio-tracks ' . implode(',', $audPassTracks);
+                    // $audSelArg carries the selected IDs (or nothing on probe failure,
+                    // matching the old -map 1:a fallback).
                     $mkvInputs .= sprintf(
                         ' -D -S%s%s "%s"',
                         $audSelArg,
@@ -1096,6 +1312,25 @@ class BatchEncoder
                 );
             }
 
+            // Direct-source audio passthrough cannot be reordered by the --audio-tracks
+            // list (verified: its order does not affect output order), so a complete
+            // --track-order is needed. Encoded audio is already reordered by the ffmpeg
+            // -map order. A partial order is dangerous: mkvmerge appends unlisted tracks
+            // at the end, which would put the video after the audio.
+            $trackOrderArg = "";
+            if ($isAudPassthrough && $audioReordered && !empty($keepTracks) && !empty($audPassTracks)) {
+                $audioInputIndex = $isVideoCopy ? 0 : 1;
+                $order = ['0:0'];
+                foreach ($keepTracks as $track) {
+                    $order[] = $audioInputIndex . ':' . $track['index'];
+                }
+                $subInputBase = $isVideoCopy ? 1 : 2;
+                for ($i = 0; $i < $subInputCount; $i++) {
+                    $order[] = ($subInputBase + $i) . ':0';
+                }
+                $trackOrderArg = ' --track-order ' . implode(',', $order);
+            }
+
             // Title (an empty string strips it)
             $titleArg = "";
             if ($this->titleInput !== null) {
@@ -1104,10 +1339,11 @@ class BatchEncoder
 
             // Generate Final Command
             $muxerJob = sprintf(
-                '%s -o "%s"%s%s' . "\n",
+                '%s -o "%s"%s%s%s' . "\n",
                 $muxCmd,
                 $this->toWinPath($finMkv),
                 $titleArg,
+                $trackOrderArg,
                 $mkvInputs,
             );
 
@@ -1137,6 +1373,10 @@ class BatchEncoder
             file_put_contents($cleanBat, $cleanJob, FILE_APPEND);
         }
 
+        foreach (array_diff_key($this->audioTrackBitrates, $usedTrackBitrates) as $index => $bitrate) {
+            echo "Warning: --bitaud-track={$index}:{$bitrate} matched no audio track in this run.\n";
+        }
+
         echo "\nDone. Created:\n";
         foreach ([$videoBat, $audioBat, $subBat, $mergeBat, $cleanBat] as $bat) {
             if (file_exists($bat)) {
@@ -1144,6 +1384,69 @@ class BatchEncoder
             }
         }
         echo "\n";
+    }
+
+    /**
+     * Estimates an audio track's bitrate from packet sizes when the container carries
+     * no per-stream bitrate (common for MKV files without mkvmerge statistics tags).
+     */
+    private function estimateAudioBitrate($filePath, $streamIndex)
+    {
+        $cmd = sprintf(
+            '"%s" -v error -select_streams %d -read_intervals "%%+#500" -show_entries "packet=size,duration_time" -print_format json "%s" 2>&1',
+            $this->toWinPath(Config::get('FFPROBE')),
+            $streamIndex,
+            $this->toWinPath($filePath),
+        );
+        $raw = shell_exec($cmd);
+        if ($raw === null) {
+            return null;
+        }
+
+        $first = strpos($raw, '{');
+        $last = strrpos($raw, '}');
+        if ($first === false || $last === false) {
+            return null;
+        }
+        $data = json_decode(substr($raw, $first, $last - $first + 1));
+        if (empty($data->packets) || !is_array($data->packets)) {
+            return null;
+        }
+
+        $bytes = 0.0;
+        $duration = 0.0;
+        foreach ($data->packets as $packet) {
+            $bytes += (float) ($packet->size ?? 0);
+            $duration += (float) ($packet->duration_time ?? 0);
+        }
+        if ($duration <= 0) {
+            return null;
+        }
+
+        return (int) round(($bytes * 8) / $duration);
+    }
+
+    /**
+     * Opus target for auto-encoded <= 2ch tracks: half the source bitrate, clamped
+     * per channel layout. Unknown bitrates fall back to the old fixed defaults.
+     */
+    private function targetOpusBitrate($channels, $sourceBitrate)
+    {
+        $isMono = ($channels === 1);
+        if (empty($sourceBitrate)) {
+            return $isMono ? 64000 : 100000;
+        }
+
+        $target = intdiv(intval($sourceBitrate), 2);
+        if ($isMono) {
+            return max(48000, min(96000, $target));
+        }
+        return max(64000, min(192000, $target));
+    }
+
+    private function formatOpusBitrate($bps)
+    {
+        return round($bps / 1000) . 'k';
     }
 
     private function swapExt($filename, $newExt, $suffix = '')

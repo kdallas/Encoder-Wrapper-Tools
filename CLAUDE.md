@@ -29,14 +29,14 @@ There is no test suite, linter, or package manager (no composer.json). The only 
 | Class | Role |
 |---|---|
 | `BatchEncoder` | CLI arg parsing, path sanitization, media scanning & grouping, per-file profile resolution, script generation. The "brain" — ~1000 lines. |
-| `Probe` | Runs `ffprobe` in two passes: (1) JSON stream/chapter metadata, (2) frame side-data for HDR mastering display metadata. Returns unified array; returns null on unparseable files (callers fall back to defaults and continue). |
+| `Probe` | Runs `ffprobe` in two passes: (1) JSON stream/chapter metadata — including the Dolby Vision configuration record and each audio track's `bit_rate`/`BPS` tag — and (2) frame side-data for HDR mastering display metadata. Returns unified array; returns null on unparseable files (callers fall back to defaults and continue). |
 | `Profiles` | Static `getVideo()`/`getAudio()` returning profile key → argument strings. Callable profiles accept dynamic overrides from `--q`, `--bitrate`, `--bitaud*`. `formatVideoExtraArgs()` separates video-specific args from audio-specific args. |
 | `ScanDir` | Recursive or flat directory scanner filtered by extension (mkv, mp4). Static state — call `ScanDir::scan($path, $exts, $recursive)`. |
 | `Config` | Static config loader; hardcoded defaults overlaid by `.env.yaml` (gitignored, resolved alongside the script or via `Phar::running(false)` when packaged). |
 
 **Three workflows, dispatched by `BatchEncoder::run()`** (user-facing behavior documented in README):
 
-1. **Standard encode** (`generateBatchFiles`): up to five `.ps1` scripts per file (`_vid`, `_aud`, `_sub`, `_mux`, `_del`). Each is omitted when it has nothing to do — no `_sub` without matching subtitles, no `_aud` for an `--aud-only` file, no `_vid` for a video-passthrough file. The final `_mux` is mkvmerge (see "Muxing" below). The per-track audio smart-logic (copy vs encode vs downmix) lives in the track loop here; the same loop applies `--langs`/`--default-lang` selection. Video passthrough (`--video=copy` global, or per-file via `--vid-only` rescue) shares one code path keyed on `$isVideoCopy`; audio passthrough (`--aud-only`) maps the source file's audio directly in the mux. Size filtering (`--skip-size`) happens earlier in `scanAndGroupTargets()`, which tags rescued files in `$skipMatchedPaths`.
+1. **Standard encode** (`generateBatchFiles`): up to five `.ps1` scripts per file (`_vid`, `_aud`, `_sub`, `_mux`, `_del`). Each is omitted when it has nothing to do — no `_sub` without matching subtitles, no `_aud` for an `--aud-only` file, no `_vid` for a video-passthrough file. The final `_mux` is mkvmerge (see "Muxing" below). The per-track audio smart-logic (copy vs encode vs downmix) lives in the track loop here; the same loop applies `--langs`/`--default-lang` selection. For auto-encoded ≤2ch tracks it routes mono to `opus-mono` (no forced upmix) and derives the Opus target from the source bitrate — half the source, clamped to 48–96 kbps mono / 64–192 kbps stereo, with explicit `--bitaud*` overrides winning. `--bitaud-track=<source-stream-index>:<bitrate>` (comma-separated/repeatable) overrides everything for that track and works for every profile by rewriting the resolved `-b:a`; copied tracks ignore it. Missing per-track bitrate is sampled from packets before falling back to fixed defaults. When no kept track is flagged default, an interactive TTY run (or `--prompt-default`) asks for one: the choice sets `$forcedDefaultIndex`, moves that track to the front of `$keepTracks` (changing the ffmpeg `-map` order and hence the `.mka` track IDs), and drives `$isDef`. `--default-lang` and existing source defaults suppress the prompt. Video passthrough (`--video=copy` global, or per-file via `--vid-only` rescue) shares one code path keyed on `$isVideoCopy`; audio passthrough (`--aud-only`) maps the source file's audio directly in the mux. Size filtering (`--skip-size`) happens earlier in `scanAndGroupTargets()`, which tags rescued files in `$skipMatchedPaths`.
 2. **Custom mux / Assembler** (`generateCustomMuxFiles`): groups files from multiple `--path` inputs by normalized filename (casefolded, punctuation → spaces) and applies ffmpeg map/disposition args read from a text file.
 3. **Custom props** (`generateCustomPropsFiles`): copies each file to the work path, then runs `mkvpropedit` with args from a text file.
 
@@ -68,6 +68,7 @@ These differ from ffmpeg's model and are not obvious:
 - An option naming a TID the file does not contribute is a **warning, not an error** (exit 0), so mistakes degrade quietly rather than failing loudly.
 - An input contributing **zero** tracks is accepted (exit 0). This is what lets the source be appended as a chapters/attachments-only input via `-D -A -S`, so no separate attachment probe is needed.
 - Output track order is sorted **by type** (video → audio → subtitles), then input order. No `--track-order` is required.
+- **`--audio-tracks` selects but does not reorder.** The list order has no effect on output order. Reordering a direct-source audio passthrough needs a complete `--track-order`; a partial order is dangerous because unlisted tracks are appended at the end (a list of only audio tracks puts the video after the audio). The standard encode path reorders at the ffmpeg `-map` stage instead.
 
 ### Chapter merging hazard
 
@@ -82,7 +83,7 @@ The mux is built per-file in four shapes. All emit each input's options *before*
 | A | normal encode | `.h265` → `outAud` (`-D -S --no-chapters`) → subtitle files → source (`-D -A -S --no-global-tags --no-track-tags`, for chapters + attachments) |
 | B | `--video=copy`, or a `--vid-only` rescue | source (`-A -S`, video + chapters + attachments) → `outAud` |
 | C | a `--aud-only` rescue | `.h265` → source (`-D -S --audio-tracks …`, audio + chapters + attachments) |
-| D | `--video=copy` **and** `--aud-only` | source once (`-S`) — the ffmpeg path used to open it twice |
+| D | `--video=copy` **and** `--aud-only` | source once (`-S --audio-tracks …`) — the ffmpeg path used to open it twice. Shapes C/D emit a complete `--track-order` when the prompt reordered the audio. |
 
 `--default-track-flag` is always emitted: mkvmerge's natural defaults differ from ffmpeg's, so omitting it changes the output. Video gets `0:1`, and audio tracks get `:1`/`:0` from the same `$isDef` decision that drives ffmpeg's `-disposition:a:N`.
 
@@ -91,6 +92,7 @@ The mux is built per-file in four shapes. All emit each input's options *before*
 - **Opus pre-skip / `CodecDelay`** is 312 samples ≈ 6.5 ms. Ogg signals it via granule positions, Matroska via `CodecDelay` (6500000 ns). The spec leaves the interaction with block placement ambiguous, so ffmpeg and mkvmerge resolved it differently — this was the origin of the "very slight pops" that motivated the `__.mkv` intermediate in 2022.
 - **`Error parsing Opus packet header`** is ffmpeg's own Opus parser flushing at EOF — innocuous, exactly once per file regardless of duration, and independent of which muxer wrote the file (ffmpeg trac #11433). It appears whenever ffmpeg *reads* Opus-in-MKV, but no longer during muxing now that mkvmerge does the final mux.
 - **ffprobe stream index vs mkvmerge track ID.** `Probe` records ffprobe's `stream.index` and the mux passes those to mkvmerge as track IDs. For files from ffmpeg/mkvmerge/NVEncC these coincide, but they are different numbering schemes and will diverge on files with unusual Matroska TrackNumbers.
+- **Dolby Vision passthrough.** `Probe` reads ffprobe's `DOVI configuration record` stream side data (MKV BlockAdditionMapping / MP4 dvcC). When present, the video job appends `--dolby-vision-profile copy` and, if `rpu_present_flag`, `--dolby-vision-rpu copy`. NVEncC outputs BL+RPU only, so profile 7 (BL+EL) is signalled as `8.1` instead of `copy`; the EL is discarded, as with any re-encode. NVEncC needs libdovi and auto-enables `aud pic-struct buf-period repeat-headers`; mkvmerge then writes the DOVI config record from the raw HEVC. P8.1 keeps its HDR10 metadata; P8.4 maps to `arib-std-b67`, P5 gets BT.2020/PQ from the stream, and P8.2's SDR base stays SDR.
 
 ## Verifying a mux change
 
