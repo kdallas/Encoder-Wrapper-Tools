@@ -6,6 +6,7 @@ class ScanDir
     private static $files;
     private static $ext_filter;
     private static $recursive;
+    private static $onDirectory;
 
     // scan(dirpath::string|array, extensions::string|array, recursive::true|false)
     public static function scan()
@@ -15,6 +16,7 @@ class ScanDir
         self::$directories = [];
         self::$files = [];
         self::$ext_filter = false;
+        self::$onDirectory = null;
 
         // Check we have minimum parameters
         if (!$args = func_get_args()) {
@@ -27,6 +29,11 @@ class ScanDir
         // Check if recursive scan | default action: no sub-directories
         if (isset($args[2]) && $args[2] == true) {
             self::$recursive = true;
+        }
+
+        // Optional per-directory callback (used for scan progress output).
+        if (isset($args[3]) && is_callable($args[3])) {
+            self::$onDirectory = $args[3];
         }
 
         // Was a filter on file extensions included? | default action: return all file types
@@ -67,6 +74,10 @@ class ScanDir
     // This is how we scan directories
     private static function find_contents($dir)
     {
+        if (self::$onDirectory !== null) {
+            (self::$onDirectory)($dir);
+        }
+
         $result = [];
         $root = scandir($dir);
         if ($root === false) {

@@ -10,6 +10,7 @@ class BatchEncoder
     private $titleInput = null;
     private $recursive = false;
     private $scanMode = null;       // --scan[=res]: report media info instead of generating scripts
+    private $scanExtensions = null; // --ext=mkv,mp4: override the scan extension filter
     private $skipSizeBytes = 0;      // Files smaller than this are skipped (0 = disabled)
     private $vidOnly = false;        // --vid-only: rescue skip-size matches, skip VIDEO encode (mux source video)
     private $audOnly = false;        // --aud-only: rescue skip-size matches, skip AUDIO encode (mux source audio)
@@ -59,6 +60,7 @@ class BatchEncoder
         '--vpp'          => '--vpp=deband',
         '--title'        => '--title="My Show" (or --title="" to strip the title)',
         '--skip-size'    => '--skip-size=500MB',
+        '--ext'          => '--ext=mkv,mp4',
     ];
 
     public function __construct($argv)
@@ -287,6 +289,24 @@ class BatchEncoder
                 // Optional value: bare --scan implies the default "res" mode.
                 $mode = $arg === '--scan' ? '' : substr($arg, 7);
                 $this->scanMode = strtolower($mode === '' ? 'res' : $mode);
+            } elseif (str_starts_with($arg, '--ext=')) {
+                $exts = [];
+                foreach (explode(',', substr($arg, 6)) as $ext) {
+                    $ext = ltrim(strtolower(trim($ext)), '.');
+                    if ($ext === '') {
+                        continue;
+                    }
+                    if (!preg_match('/^[a-z0-9]+$/', $ext)) {
+                        throw new Exception("Invalid extension '{$ext}' in --ext. Use letters/digits only, e.g. --ext=mkv,mp4");
+                    }
+                    $exts[] = $ext;
+                }
+                if (empty($exts)) {
+                    throw new Exception("--ext requires at least one extension. Example: --ext=mkv,mp4");
+                }
+                $this->scanExtensions = array_values(array_unique(
+                    array_merge($this->scanExtensions ?? [], $exts),
+                ));
             } elseif ($arg === '--recursive') {
                 $this->recursive = true;
             } elseif (isset(self::VALUE_FLAGS[$arg])) {
@@ -443,6 +463,10 @@ class BatchEncoder
     {
         if (empty($this->pathInputs)) {
             throw new Exception("Missing --path value(s)");
+        }
+
+        if ($this->scanExtensions !== null && $this->scanMode === null) {
+            throw new Exception("--ext is only supported with --scan.");
         }
 
         // Scan mode is the only mode that does not require --prefix (or profiles).
@@ -620,12 +644,11 @@ class BatchEncoder
 
     /**
      * Resolve all --path inputs into a flat list of media files.
-     * Shared by the encode workflows and --scan.
+     * Shared by the encode workflows and --scan (which also accepts AVI).
      */
-    private function collectSourceFiles()
+    private function collectSourceFiles($srcExts = ['mkv', 'mp4'], $onDir = null)
     {
         $files = [];
-        $srcExts = ['mkv','mp4'];
 
         foreach ($this->pathInputs as $inputPath) {
             // Robust Check: Try Unix path first, then Windows path
@@ -642,7 +665,12 @@ class BatchEncoder
                 echo "Scanning: $scanPath (Recursive: " . ($this->recursive ? 'ON' : 'OFF') . ")\n";
 
                 // ScanDir returns filenames/paths, which we then sanitize back to /
-                $found = ScanDir::scan($scanPath, $srcExts, $this->recursive);
+                $found = ScanDir::scan($scanPath, $srcExts, $this->recursive, $onDir);
+
+                // End the per-directory progress line before the next input.
+                if ($onDir !== null) {
+                    fwrite(STDOUT, "\n");
+                }
 
                 // ScanDir might return mixed slashes depending on OS; unify them here for safety.
                 foreach (array_map(fn($p) => $this->sanitizePath($p, false), $found) as $file) {
@@ -661,7 +689,13 @@ class BatchEncoder
      */
     private function runScan()
     {
-        $files = $this->collectSourceFiles();
+        $exts = $this->scanExtensions ?? ['mkv', 'mp4', 'avi', 'asf', 'mpg', 'wmv'];
+        $files = $this->collectSourceFiles(
+            $exts,
+            function () {
+                $this->progressDot();
+            },
+        );
 
         if (empty($files)) {
             throw new Exception("No valid files found in any provided paths.");
@@ -670,29 +704,51 @@ class BatchEncoder
         // Stable report order across multiple --path inputs (and no duplicates
         // when the same path is supplied twice).
         $files = array_values(array_unique($files));
-        usort($files, 'strnatcasecmp');
+        usort($files, ['WindowsSort', 'compare']);
 
-        echo "\n";
+        // Probe loop: collect one result object per file.
+        fwrite(STDOUT, "Probing: ");
+        $results = [];
         foreach ($files as $file) {
-            $size = $this->getFileSize($file);
-            $sizeText = $size === false ? 'unknown' : $this->humanSize($size);
+            $entry = new stdClass();
+            $entry->path = $file;
+            $entry->size = $this->getFileSize($file);
 
             try {
-                $info = Probe::videoInfo($file);
+                $entry->probe = Probe::videoInfo($file);
             } catch (Exception $e) {
                 // One unreadable file must not abort the whole report.
-                $info = null;
+                $entry->probe = null;
             }
-            if ($info === null) {
+
+            $results[] = $entry;
+            $this->progressDot();
+        }
+        fwrite(STDOUT, "\n\n");
+
+        // Output loop: format and print only after every probe has finished.
+        foreach ($results as $entry) {
+            $sizeText = $entry->size === false ? 'unknown' : $this->humanSize($entry->size);
+
+            if ($entry->probe === null) {
                 $resText = 'unknown';
-            } elseif ($info['width'] > 0 && $info['height'] > 0) {
-                $resText = $info['width'] . 'x' . $info['height'];
+            } elseif ($entry->probe['width'] > 0 && $entry->probe['height'] > 0) {
+                $resText = $entry->probe['width'] . 'x' . $entry->probe['height'];
             } else {
                 $resText = 'no video';
             }
 
-            echo "  " . basename($file) . " | " . $sizeText . " | " . $resText . "\n";
+            echo "  " . basename($entry->path) . " | " . $sizeText . " | " . $resText . "\n";
         }
+    }
+
+    /**
+     * Writes a single progress dot immediately (used by --scan).
+     */
+    private function progressDot()
+    {
+        fwrite(STDOUT, '.');
+        fflush(STDOUT);
     }
 
     /**

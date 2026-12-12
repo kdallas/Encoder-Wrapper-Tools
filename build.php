@@ -18,6 +18,7 @@ $phar->addFile('classes/Config.php');
 $phar->addFile('classes/Probe.php');
 $phar->addFile('classes/Profiles.php');
 $phar->addFile('classes/ScanDir.php');
+$phar->addFile('classes/WindowsSort.php');
 
 // Exclude the build script itself
 if (isset($phar['build.php'])) {
@@ -48,6 +49,7 @@ $bundleFiles = [
     'classes/Profiles.php',
     'classes/Probe.php',
     'classes/ScanDir.php',
+    'classes/WindowsSort.php',
     'classes/BatchEncoder.php',
     'run.php',
 ];
