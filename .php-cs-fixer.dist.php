@@ -3,6 +3,9 @@
 $finder = (new PhpCsFixer\Finder())
     ->in(__DIR__)
     ->name('*.php')
+    // build/ holds generated artifacts (including the concatenated exe bundle),
+    // not source — never reformat them.
+    ->exclude(['build'])
     // Backup/history files are gitignored and not source of truth — never reformat them.
     ->notName('*-bak*');
 

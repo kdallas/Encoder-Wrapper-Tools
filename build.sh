@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 php build.php
-phpacker build --src=./batch-encoder.phar
+phpacker build --src=./build/batch-encoder.php
 
 # phpacker clears build/windows-x64/ on every build, so the copy must run
 # afterwards or it would be wiped.
@@ -48,5 +48,9 @@ php -r '
     $zip->close();
 ' build/windows-x64 "$tmp_zip"
 mv -f "$tmp_zip" "build/windows-x64/$zip_name"
+
+# The bundle is only an input to phpacker; remove it so build/ holds only
+# the packaged artifacts.
+rm -f build/batch-encoder.php
 
 echo "Packaged: build/windows-x64/$zip_name"

@@ -41,8 +41,10 @@ class Config
             $baseDir = dirname($pharPath);
         } else {
             // STANDARD MODE: The project root is the parent of classes/,
-            // where this file and .env.yaml live.
-            $baseDir = dirname(__DIR__);
+            // where this file and .env.yaml live. When running from the
+            // single-file bundle, run.php defines APP_BASE_DIR as the
+            // entry script's directory instead.
+            $baseDir = defined('APP_BASE_DIR') ? APP_BASE_DIR : dirname(__DIR__);
         }
 
         // Check for .env file

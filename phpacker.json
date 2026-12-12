@@ -1,5 +1,5 @@
 {
-    "src": "./batch-encoder.phar",
+    "src": "./build/batch-encoder.php",
     "dest": "./build",
     "platform": "windows",
     "architectures": ["x64"],

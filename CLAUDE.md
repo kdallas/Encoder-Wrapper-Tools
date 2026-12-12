@@ -14,11 +14,14 @@ A PHP 8.0+ CLI tool that generates PowerShell scripts for batch HEVC/Opus video 
 # Run the tool (see README for full argument reference)
 php run.php --path="..." --prefix=...
 
-# Build Phar archive
+# Build the Phar and the single-file exe bundle
 php build.php
+
+# Full release package: Phar + exe + .env-example.yaml + zip
+./build.sh
 ```
 
-There is no test suite, linter, or package manager (no composer.json). The only build step is `php build.php`, which packages `run.php` and `classes/` into `batch-encoder.phar` with `run.php` as stub. Verify changes by running `php run.php` against a temp directory of dummy/real media files and inspecting the generated `.ps1` output.
+There is no test suite, linter, or package manager (no composer.json). `php build.php` writes `batch-encoder.phar` (with `run.php` as stub) and `build/batch-encoder.php`, a single-file concatenation of `classes/*.php` plus `run.php`. The standalone exe is packaged by phpacker from the single-file bundle rather than the Phar: PHP's phar stream wrapper misreads entry offsets when the archive sits on a UNC path, so a phar-based exe can only run from local drives. Verify changes by running `php run.php` against a temp directory of dummy/real media files and inspecting the generated `.ps1` output.
 
 ## Architecture
 
@@ -120,3 +123,4 @@ Compare those hashes against the reference, then use `mkvmerge -J` for duration,
 - **Windows-first** — the generated `.ps1` files are PowerShell scripts; `Config` defaults point to Windows paths.
 - **Backup files are gitignored** — `*-bak*` patterns exclude the numerous `.php-bak*.php` files. Only the canonical `.php` files are source of truth.
 - **`.env.yaml` is local-only** — never committed; each environment has its own tool paths. `.env-example.yaml` is the documented template.
+- **The exe is built from a single-file bundle, not the Phar** — `build/batch-encoder.php` is a concatenation of the classes and `run.php`; phpacker embeds that directly, so the `.exe` runs from UNC/network paths. A phar-based exe cannot: PHP's phar stream wrapper misreads entry offsets on UNC paths, and `run.php` detects the `phar:////` prefix and exits with an explanatory error. `phpacker.json` therefore points `src` at the bundle.
