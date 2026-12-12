@@ -4,6 +4,8 @@ This readme provides a comprehensive overview of the PHP-based batch video encod
 
 A robust, configurable batch automation tool written in PHP. It generates PowerShell scripts to process video files (MKV/MP4) using `ffmpeg`, `mkvmerge`, `mkvpropedit`, and `NVEncC`.
 
+> **Prefer not to install PHP?** The [standalone Windows executable](https://github.com/kdallas/Encoder-Wrapper-Tools/releases) bundles PHP. Download `batch-encoder-win-x64.zip` from the latest release, extract it, configure `.env.yaml`, and run `batch-encoder.exe`; the external tools below are still required.
+
 It automates the complex chain of **Video Encoding** (NVEnc/HEVC), **Audio Processing** (Smart Copy/Opus/AAC), **Subtitle Extraction**, **Chapter Preservation**, and final **Muxing**. Beyond standard encoding, it now supports advanced **"Assembler"** workflows for merging streams from multiple sources and editing file metadata in batches.
 
 <br>
@@ -29,7 +31,7 @@ It automates the complex chain of **Video Encoding** (NVEnc/HEVC), **Audio Proce
 
 ## **Requirements**
 
-- **PHP 8.0+ (CLI)**: Required to execute the runner script: [PHP for Windows](https://windows.php.net/download/).
+- **PHP 8.0+ (CLI)**: Required only when running from source: [PHP for Windows](https://windows.php.net/download/). The [standalone release](https://github.com/kdallas/Encoder-Wrapper-Tools/releases) already bundles PHP.
 - **NVEncC**: Used for GPU hardware-accelerated HEVC video encoding: [Rigaya NVEnc](https://github.com/rigaya/NVEnc/releases).
 - **FFmpeg Utils**: (`ffmpeg.exe` & `ffprobe.exe`) Required for audio encoding, stream analysis, and muxing: [Gyan builds](https://www.gyan.dev/ffmpeg/builds/).
 - **MKVToolNix**: (`mkvmerge.exe` & `mkvpropedit.exe`) Used for container operations and metadata editing: [MKVToolNix](https://mkvtoolnix.download/downloads.html#windows).
@@ -88,6 +90,8 @@ Run the application from the terminal using the following syntax:
 ```bash
 ./run.php --path="[Source Path]" --prefix="[Output Name]" [Options]
 ```
+
+When using the standalone executable, substitute `.\batch-encoder.exe` for `./run.php` in the examples below.
 
 ## **Core Arguments**
 
