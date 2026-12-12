@@ -96,8 +96,10 @@ Run the application from the terminal using the following syntax:
 | `--path` | **Required.** The source path. Can be used multiple times for multi-source merging. |
 | `--prefix` | **Required**, except with `--scan`. A unique name for the job batch (names the output `.ps1` files). |
 | `--recursive` | Enables recursive scanning of subdirectories. |
-| `--scan` | Reports media info to stdout instead of generating scripts. `--scan` (or `--scan=res`) lists each MKV, MP4, AVI, ASF, MPG, or WMV file's name, size, and resolution, sorted in Windows Explorer order. `--prefix` is not required. Combine with `--recursive` to include subdirectories. Progress dots show each directory scanned and each file probed before the report. Cannot be combined with `--custom-mux`, `--custom-props`, `--skip-size`, `--vid-only`, or `--aud-only`. |
+| `--scan` | Reports media info to stdout instead of generating scripts. `--scan` prints a table of each MKV, MP4, AVI, ASF, MPG, or WMV file's name, size, and resolution, sorted in Windows Explorer order. `--prefix` is not required. Combine with `--recursive` to include subdirectories; recursive reports add a Folder column showing each file's folder relative to the scanned root (`.` for root files). Progress dots show each directory scanned and each file probed before the report. Labels and progress are ANSI-coloured when writing to a terminal (honours `NO_COLOR` and `--no-color`/`--no-colour`); CSV output is never coloured. Cannot be combined with `--custom-mux`, `--custom-props`, `--skip-size`, `--vid-only`, or `--aud-only`. |
 | `--ext` | Comma-separated list of extensions for `--scan`, overriding the default set (e.g. `--ext=mkv` or `--ext=mkv,mp4`). Case-insensitive; leading dots are ignored; repeatable. Only valid with `--scan` (explicitly named `--path=file.ext` inputs are always included). |
+| `--csv` | With `--scan`, emits CSV to stdout instead of the table. Columns are `Folder,File,Size,Resolution` when `--recursive` is set, otherwise `File,Size,Resolution`. Progress dots and notices go to stderr, so stdout can be redirected directly to a `.csv` file. |
+| `--no-color` | Disables ANSI colour output for this run. `--no-colour` is accepted as an alias; the `NO_COLOR` environment variable has the same effect. |
 | `--out-path` | Overrides the work path where intermediate/final media is written (default: `DEFAULT_WRK_PATH` from `.env.yaml`). |
 | `--job-path` | Overrides the directory the generated `.ps1` scripts are written to (default: `DEFAULT_JOB_PATH` from `.env.yaml`). |
 | `--skip-size` | Skips source files smaller than the given size, excluding them from all generated `.ps1` outputs (Format: `500MB` or `1.5GB`; decimal values allowed). MB/GB are treated as binary units (MiB/GiB). Standard workflow only — rejected with `--custom-mux`/`--custom-props`, since those pair files across `--path` inputs and dropping individual files would break the input mapping. |
@@ -214,7 +216,12 @@ This mode allows you to modify file headers (Default flags, Track Names) in-plac
 
 **Resolution Info Scan (no encode):**
 ```sh
-./run.php --path="X:\Movies\1990s" --scan=res --recursive
+./run.php --path="X:\Movies\1990s" --scan --recursive
+```
+
+**Scan to CSV:**
+```sh
+./run.php --path="X:\Movies\1990s" --scan --recursive --csv > movies.csv
 ```
 
 **Standard High-Quality Recursive Batch:**

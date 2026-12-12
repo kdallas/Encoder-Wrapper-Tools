@@ -9,8 +9,11 @@ class BatchEncoder
     private $customPropsFile = "";
     private $titleInput = null;
     private $recursive = false;
-    private $scanMode = null;       // --scan[=res]: report media info instead of generating scripts
+    private $scanMode = false;      // --scan: report media info instead of generating scripts
     private $scanExtensions = null; // --ext=mkv,mp4: override the scan extension filter
+    private $csvMode = false;       // --csv: emit scan results as CSV instead of a table
+    private $colorSupport = [];     // Lazily computed ANSI support per stream (stdout/stderr)
+    private $noColor = false;       // --no-color/--no-colour: force ANSI output off
     private $skipSizeBytes = 0;      // Files smaller than this are skipped (0 = disabled)
     private $vidOnly = false;        // --vid-only: rescue skip-size matches, skip VIDEO encode (mux source video)
     private $audOnly = false;        // --aud-only: rescue skip-size matches, skip AUDIO encode (mux source audio)
@@ -63,6 +66,21 @@ class BatchEncoder
         '--ext'          => '--ext=mkv,mp4',
     ];
 
+    /**
+     * Boolean flags. A "=value" form is rejected so it cannot silently fall
+     * through to the NVEncC dynamic-args catch-all.
+     */
+    private const BOOLEAN_FLAGS = [
+        '--scan',
+        '--csv',
+        '--no-color',
+        '--no-colour',
+        '--recursive',
+        '--vid-only',
+        '--aud-only',
+        '--prompt-default',
+    ];
+
     public function __construct($argv)
     {
         try {
@@ -74,8 +92,8 @@ class BatchEncoder
             $this->validateInputs();
 
             // Only resolve profiles if NOT scanning and NOT doing a custom job
-            if ($this->scanMode !== null) {
-                echo "Mode: Info Scan ({$this->scanMode})\n";
+            if ($this->scanMode) {
+                $this->info('Mode:', " Info Scan\n");
             } elseif (empty($this->customMuxFile) && empty($this->customPropsFile)) {
                 $this->resolveProfiles();
             } else {
@@ -90,7 +108,7 @@ class BatchEncoder
                 echo "Output Path (Jobs): {$this->jobPath}\n\n";
             }
         } catch (Exception $e) {
-            echo "Error: " . $e->getMessage() . "\n";
+            fwrite($this->csvMode ? STDERR : STDOUT, "Error: " . $e->getMessage() . "\n");
             exit(1);
         }
     }
@@ -99,7 +117,7 @@ class BatchEncoder
     {
         try {
             // Info scan: report media details to stdout instead of generating scripts.
-            if ($this->scanMode !== null) {
+            if ($this->scanMode) {
                 $this->runScan();
                 return;
             }
@@ -128,7 +146,7 @@ class BatchEncoder
             }
 
         } catch (Exception $e) {
-            echo "Error: " . $e->getMessage() . "\n";
+            fwrite($this->csvMode ? STDERR : STDOUT, "Error: " . $e->getMessage() . "\n");
             exit(1);
         }
     }
@@ -285,10 +303,8 @@ class BatchEncoder
                 $this->audOnly = true;
             } elseif ($arg === '--prompt-default') {
                 $this->forcePromptDefault = true;
-            } elseif ($arg === '--scan' || str_starts_with($arg, '--scan=')) {
-                // Optional value: bare --scan implies the default "res" mode.
-                $mode = $arg === '--scan' ? '' : substr($arg, 7);
-                $this->scanMode = strtolower($mode === '' ? 'res' : $mode);
+            } elseif ($arg === '--scan') {
+                $this->scanMode = true;
             } elseif (str_starts_with($arg, '--ext=')) {
                 $exts = [];
                 foreach (explode(',', substr($arg, 6)) as $ext) {
@@ -309,9 +325,16 @@ class BatchEncoder
                 ));
             } elseif ($arg === '--recursive') {
                 $this->recursive = true;
+            } elseif ($arg === '--csv') {
+                $this->csvMode = true;
+            } elseif ($arg === '--no-color' || $arg === '--no-colour') {
+                $this->noColor = true;
             } elseif (isset(self::VALUE_FLAGS[$arg])) {
                 // Caught before the catch-all so a value-less flag fails loudly
                 throw new Exception("{$arg} requires a value. Example: " . self::VALUE_FLAGS[$arg]);
+            } elseif (preg_match('/^(--[a-z-]+)=/', $arg, $boolMatch) && in_array($boolMatch[1], self::BOOLEAN_FLAGS, true)) {
+                // Boolean flags take no value; reject instead of leaking to NVEncC.
+                throw new Exception("{$boolMatch[1]} does not take a value. Use {$boolMatch[1]} on its own.");
             } elseif (str_starts_with($arg, '--')) {
                 // Dynamic args (e.g. --q=20)
                 $cleanArg = substr($arg, 2);
@@ -465,12 +488,15 @@ class BatchEncoder
             throw new Exception("Missing --path value(s)");
         }
 
-        if ($this->scanExtensions !== null && $this->scanMode === null) {
+        if ($this->scanExtensions !== null && !$this->scanMode) {
             throw new Exception("--ext is only supported with --scan.");
+        }
+        if ($this->csvMode && !$this->scanMode) {
+            throw new Exception("--csv is only supported with --scan.");
         }
 
         // Scan mode is the only mode that does not require --prefix (or profiles).
-        if ($this->scanMode !== null) {
+        if ($this->scanMode) {
             $conflicts = [];
             if (!empty($this->customMuxFile)) {
                 $conflicts[] = '--custom-mux';
@@ -491,9 +517,6 @@ class BatchEncoder
                 throw new Exception("--scan cannot be combined with: " . implode(', ', $conflicts));
             }
 
-            if (!in_array($this->scanMode, ['res'], true)) {
-                throw new Exception("Unknown --scan mode '{$this->scanMode}'. Supported modes: res");
-            }
             return;
         }
 
@@ -646,7 +669,7 @@ class BatchEncoder
      * Resolve all --path inputs into a flat list of media files.
      * Shared by the encode workflows and --scan (which also accepts AVI).
      */
-    private function collectSourceFiles($srcExts = ['mkv', 'mp4'], $onDir = null)
+    private function collectSourceFiles($srcExts = ['mkv', 'mp4'], $onDir = null, $onWarning = null)
     {
         $files = [];
 
@@ -656,20 +679,20 @@ class BatchEncoder
             $existsDir  = is_dir($inputPath)  || is_dir($this->toWinPath($inputPath));
 
             if ($existsFile) {
-                echo "Source identified as Single File: $inputPath\n";
+                $this->info('Source identified as Single File:', " {$inputPath}\n");
                 $files[] = $inputPath;
             } elseif ($existsDir) {
                 // Remove any trailing slashes since ScanDir adds DIRECTORY_SEPARATOR
                 // Pass Windows-style path to the scanner to ensure UNC compatibility
                 $scanPath = $this->toWinPath(rtrim($inputPath, ' /\\'));
-                echo "Scanning: $scanPath (Recursive: " . ($this->recursive ? 'ON' : 'OFF') . ")\n";
+                $this->info('Scanning:', " {$scanPath} (Recursive: " . ($this->recursive ? 'ON' : 'OFF') . ")\n");
 
                 // ScanDir returns filenames/paths, which we then sanitize back to /
-                $found = ScanDir::scan($scanPath, $srcExts, $this->recursive, $onDir);
+                $found = ScanDir::scan($scanPath, $srcExts, $this->recursive, $onDir, $onWarning);
 
                 // End the per-directory progress line before the next input.
                 if ($onDir !== null) {
-                    fwrite(STDOUT, "\n");
+                    $this->progressText("\n");
                 }
 
                 // ScanDir might return mixed slashes depending on OS; unify them here for safety.
@@ -677,7 +700,7 @@ class BatchEncoder
                     $files[] = $file;
                 }
             } else {
-                echo "Warning: Path not found: $inputPath\n";
+                $this->info('Warning:', " Path not found: {$inputPath}\n", '33');
             }
         }
 
@@ -685,7 +708,7 @@ class BatchEncoder
     }
 
     /**
-     * --scan[=res]: report each media file's name, size, and resolution.
+     * --scan: report each media file's name, size, and resolution.
      */
     private function runScan()
     {
@@ -694,6 +717,9 @@ class BatchEncoder
             $exts,
             function () {
                 $this->progressDot();
+            },
+            function ($dir) {
+                $this->info('Warning:', " Could not read directory: {$dir}\n", '33');
             },
         );
 
@@ -707,7 +733,8 @@ class BatchEncoder
         usort($files, ['WindowsSort', 'compare']);
 
         // Probe loop: collect one result object per file.
-        fwrite(STDOUT, "Probing: ");
+        $this->progressLabel('Probing:');
+        $this->progressText(' ');
         $results = [];
         foreach ($files as $file) {
             $entry = new stdClass();
@@ -724,9 +751,16 @@ class BatchEncoder
             $results[] = $entry;
             $this->progressDot();
         }
-        fwrite(STDOUT, "\n\n");
+        $this->progressText("\n\n");
 
-        // Output loop: format and print only after every probe has finished.
+        // Output loop: format the rows, then print an aligned table.
+        $showFolder = $this->recursive;
+        $rows = [];
+        $folderWidth = strlen('Folder');
+        $nameWidth = strlen('File');
+        $sizeWidth = strlen('Size');
+        $resWidth = strlen('Resolution');
+
         foreach ($results as $entry) {
             $sizeText = $entry->size === false ? 'unknown' : $this->humanSize($entry->size);
 
@@ -738,17 +772,202 @@ class BatchEncoder
                 $resText = 'no video';
             }
 
-            echo "  " . basename($entry->path) . " | " . $sizeText . " | " . $resText . "\n";
+            $name = basename($entry->path);
+            if ($showFolder) {
+                $folder = $this->relativeFolder($entry->path);
+                $rows[] = [$folder, $name, $sizeText, $resText];
+                $folderWidth = max($folderWidth, strlen($folder));
+            } else {
+                $rows[] = [$name, $sizeText, $resText];
+            }
+            $nameWidth = max($nameWidth, strlen($name));
+            $sizeWidth = max($sizeWidth, strlen($sizeText));
+            $resWidth = max($resWidth, strlen($resText));
+        }
+
+        if ($this->csvMode) {
+            $headers = $showFolder
+                ? ['Folder', 'File', 'Size', 'Resolution']
+                : ['File', 'Size', 'Resolution'];
+            fwrite(STDOUT, $this->csvLine($headers));
+            foreach ($rows as $row) {
+                fwrite(STDOUT, $this->csvLine($row));
+            }
+            return;
+        }
+
+        if ($showFolder) {
+            $header = sprintf(
+                "  %-{$folderWidth}s  %-{$nameWidth}s  %{$sizeWidth}s  %s",
+                'Folder',
+                'File',
+                'Size',
+                'Resolution',
+            );
+            fwrite(STDOUT, $this->colorize($header, '1;33', STDOUT) . "\n");
+
+            $separator = "  " . str_repeat('-', $folderWidth)
+                . "  " . str_repeat('-', $nameWidth)
+                . "  " . str_repeat('-', $sizeWidth)
+                . "  " . str_repeat('-', $resWidth);
+            fwrite(STDOUT, $this->colorize($separator, '2', STDOUT) . "\n");
+            foreach ($rows as [$folder, $name, $sizeText, $resText]) {
+                printf(
+                    "  %-{$folderWidth}s  %-{$nameWidth}s  %{$sizeWidth}s  %s\n",
+                    $folder,
+                    $name,
+                    $sizeText,
+                    $resText,
+                );
+            }
+            return;
+        }
+
+        $header = sprintf("  %-{$nameWidth}s  %{$sizeWidth}s  %s", 'File', 'Size', 'Resolution');
+        fwrite(STDOUT, $this->colorize($header, '1;33', STDOUT) . "\n");
+
+        $separator = "  " . str_repeat('-', $nameWidth)
+            . "  " . str_repeat('-', $sizeWidth)
+            . "  " . str_repeat('-', $resWidth);
+        fwrite(STDOUT, $this->colorize($separator, '2', STDOUT) . "\n");
+
+        foreach ($rows as [$name, $sizeText, $resText]) {
+            printf("  %-{$nameWidth}s  %{$sizeWidth}s  %s\n", $name, $sizeText, $resText);
         }
     }
 
     /**
-     * Writes a single progress dot immediately (used by --scan).
+     * Folder relative to the matching --path directory (used in recursive scans).
+     * Root-level files report "."; files not under a directory input fall back
+     * to their full directory.
+     */
+    private function relativeFolder($file)
+    {
+        $bestRoot = null;
+        foreach ($this->pathInputs as $input) {
+            $root = rtrim($input, '/');
+            if ($root === '' || strlen($root) >= strlen($file)) {
+                continue;
+            }
+            if (strncasecmp($file, $root, strlen($root)) !== 0) {
+                continue;
+            }
+            if ($file[strlen($root)] !== '/') {
+                continue;
+            }
+            if ($bestRoot === null || strlen($root) > strlen($bestRoot)) {
+                $bestRoot = $root;
+            }
+        }
+
+        if ($bestRoot === null) {
+            return str_replace('/', DIRECTORY_SEPARATOR, dirname($file));
+        }
+
+        $relative = substr($file, strlen($bestRoot) + 1);
+        $folder = dirname($relative);
+
+        return str_replace('/', DIRECTORY_SEPARATOR, $folder);
+    }
+
+    /**
+     * Writes scan notices to stdout, or stderr in CSV mode so stdout stays
+     * machine-parseable. The label is coloured when scan mode is active and
+     * the target stream supports ANSI.
+     */
+    private function info($label, $message, $color = '36')
+    {
+        $stream = $this->csvMode ? STDERR : STDOUT;
+        $text = $this->scanMode ? $this->colorize($label, $color, $stream) : $label;
+        fwrite($stream, $text . $message);
+    }
+
+    /**
+     * Writes progress output immediately; in CSV mode it goes to stderr.
+     */
+    private function progressText($text)
+    {
+        $stream = $this->csvMode ? STDERR : STDOUT;
+        fwrite($stream, $text);
+        fflush($stream);
+    }
+
+    /**
+     * Writes a coloured progress label immediately.
+     */
+    private function progressLabel($label)
+    {
+        $stream = $this->csvMode ? STDERR : STDOUT;
+        fwrite($stream, $this->colorize($label, '36', $stream));
+        fflush($stream);
+    }
+
+    /**
+     * Writes a single progress dot (used by --scan).
      */
     private function progressDot()
     {
-        fwrite(STDOUT, '.');
-        fflush(STDOUT);
+        $stream = $this->csvMode ? STDERR : STDOUT;
+        fwrite($stream, $this->colorize('.', '90', $stream));
+        fflush($stream);
+    }
+
+    /**
+     * Wraps text in an SGR sequence when the target stream supports ANSI.
+     */
+    private function colorize($text, $code, $stream)
+    {
+        if (!$this->supportsColor($stream)) {
+            return $text;
+        }
+        return "\033[{$code}m{$text}\033[0m";
+    }
+
+    /**
+     * ANSI is used only on a terminal, never with NO_COLOR/TERM=dumb, and
+     * never for redirected output.
+     */
+    private function supportsColor($stream)
+    {
+        $key = $stream === STDERR ? 'err' : 'out';
+        if (array_key_exists($key, $this->colorSupport)) {
+            return $this->colorSupport[$key];
+        }
+
+        $enabled = !$this->noColor;
+        $envNoColor = getenv('NO_COLOR');
+        if ($enabled && $envNoColor !== false && $envNoColor !== '') {
+            $enabled = false;
+        }
+        if ($enabled && getenv('TERM') === 'dumb') {
+            $enabled = false;
+        }
+        if ($enabled && (!function_exists('stream_isatty') || !@stream_isatty($stream))) {
+            $enabled = false;
+        }
+        if ($enabled && PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_vt100_support')) {
+            // Best effort: enables VT processing on classic conhost; Windows
+            // Terminal and mintty already understand ANSI.
+            @sapi_windows_vt100_support($stream, true);
+        }
+
+        return $this->colorSupport[$key] = $enabled;
+    }
+
+    /**
+     * Formats one CSV row, quoting only when the field needs it.
+     */
+    private function csvLine(array $fields)
+    {
+        $escaped = [];
+        foreach ($fields as $field) {
+            $field = (string) $field;
+            if (strpbrk($field, ",\"\r\n") !== false) {
+                $field = '"' . str_replace('"', '""', $field) . '"';
+            }
+            $escaped[] = $field;
+        }
+        return implode(',', $escaped) . "\n";
     }
 
     /**

@@ -7,7 +7,8 @@ USAGE EXAMPLES:
     Dynamic:    ./run.php --path="..." --prefix=Movie --video=cqp   --q=18
     Cropping:   ./run.php --path="..." --prefix=Movie --video=cqp   --crop=0,140,0,140
     Recursive:  ./run.php --path="..." --prefix=Show  --recursive
-    Scan:       ./run.php --path="..." --scan=res --recursive
+    Scan:       ./run.php --path="..." --scan --recursive
+    Scan CSV:   ./run.php --path="..." --scan --csv > files.csv
 */
 
 // The packaged executable embeds this file in the .exe via PHP's micro SAPI.

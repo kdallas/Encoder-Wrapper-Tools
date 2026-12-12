@@ -7,6 +7,7 @@ class ScanDir
     private static $ext_filter;
     private static $recursive;
     private static $onDirectory;
+    private static $onWarning;
 
     // scan(dirpath::string|array, extensions::string|array, recursive::true|false)
     public static function scan()
@@ -17,6 +18,7 @@ class ScanDir
         self::$files = [];
         self::$ext_filter = false;
         self::$onDirectory = null;
+        self::$onWarning = null;
 
         // Check we have minimum parameters
         if (!$args = func_get_args()) {
@@ -34,6 +36,11 @@ class ScanDir
         // Optional per-directory callback (used for scan progress output).
         if (isset($args[3]) && is_callable($args[3])) {
             self::$onDirectory = $args[3];
+        }
+
+        // Optional unreadable-directory callback (used to route scan warnings).
+        if (isset($args[4]) && is_callable($args[4])) {
+            self::$onWarning = $args[4];
         }
 
         // Was a filter on file extensions included? | default action: return all file types
@@ -81,7 +88,11 @@ class ScanDir
         $result = [];
         $root = scandir($dir);
         if ($root === false) {
-            echo "Warning: Could not read directory: {$dir}\n";
+            if (self::$onWarning !== null) {
+                (self::$onWarning)($dir);
+            } else {
+                echo "Warning: Could not read directory: {$dir}\n";
+            }
             return [];
         }
         foreach ($root as $value) {
