@@ -15,9 +15,13 @@ $phar = new Phar($pharFile);
 $phar->addFile('run.php');
 $phar->addFile('classes/BatchEncoder.php');
 $phar->addFile('classes/Config.php');
+$phar->addFile('classes/Console.php');
+$phar->addFile('classes/InfoScan.php');
+$phar->addFile('classes/PathTools.php');
 $phar->addFile('classes/Probe.php');
 $phar->addFile('classes/Profiles.php');
 $phar->addFile('classes/ScanDir.php');
+$phar->addFile('classes/SourceCollector.php');
 $phar->addFile('classes/WindowsSort.php');
 
 // Exclude the build script itself
@@ -50,6 +54,10 @@ $bundleFiles = [
     'classes/Probe.php',
     'classes/ScanDir.php',
     'classes/WindowsSort.php',
+    'classes/PathTools.php',
+    'classes/Console.php',
+    'classes/SourceCollector.php',
+    'classes/InfoScan.php',
     'classes/BatchEncoder.php',
     'run.php',
 ];

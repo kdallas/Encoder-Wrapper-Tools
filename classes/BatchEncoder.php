@@ -12,7 +12,6 @@ class BatchEncoder
     private $scanMode = false;      // --scan: report media info instead of generating scripts
     private $scanExtensions = null; // --ext=mkv,mp4: override the scan extension filter
     private $csvMode = false;       // --csv: emit scan results as CSV instead of a table
-    private $colorSupport = [];     // Lazily computed ANSI support per stream (stdout/stderr)
     private $noColor = false;       // --no-color/--no-colour: force ANSI output off
     private $skipSizeBytes = 0;      // Files smaller than this are skipped (0 = disabled)
     private $vidOnly = false;        // --vid-only: rescue skip-size matches, skip VIDEO encode (mux source video)
@@ -91,21 +90,21 @@ class BatchEncoder
             $this->parseArguments($argv);
             $this->validateInputs();
 
-            // Only resolve profiles if NOT scanning and NOT doing a custom job
-            if ($this->scanMode) {
-                $this->info('Mode:', " Info Scan\n");
-            } elseif (empty($this->customMuxFile) && empty($this->customPropsFile)) {
-                $this->resolveProfiles();
-            } else {
-                echo "Mode: Custom Job (skipping profile resolution)\n";
-                if ($this->customMuxFile) {
-                    echo "Type: Mux Passthrough ({$this->customMuxFile})\n";
+            // Scan mode skips profile resolution; InfoScan handles its own output.
+            if (!$this->scanMode) {
+                if (empty($this->customMuxFile) && empty($this->customPropsFile)) {
+                    $this->resolveProfiles();
+                } else {
+                    echo "Mode: Custom Job (skipping profile resolution)\n";
+                    if ($this->customMuxFile) {
+                        echo "Type: Mux Passthrough ({$this->customMuxFile})\n";
+                    }
+                    if ($this->customPropsFile) {
+                        echo "Type: Property Edit ({$this->customPropsFile})\n";
+                    }
+                    echo "Output Path (Work): {$this->wrkPath}\n";
+                    echo "Output Path (Jobs): {$this->jobPath}\n\n";
                 }
-                if ($this->customPropsFile) {
-                    echo "Type: Property Edit ({$this->customPropsFile})\n";
-                }
-                echo "Output Path (Work): {$this->wrkPath}\n";
-                echo "Output Path (Jobs): {$this->jobPath}\n\n";
             }
         } catch (Exception $e) {
             fwrite($this->csvMode ? STDERR : STDOUT, "Error: " . $e->getMessage() . "\n");
@@ -158,54 +157,12 @@ class BatchEncoder
      */
     private function sanitizePath($path, $isDir = false)
     {
-        // Unify Slashes to /
-        $clean = str_replace('\\', '/', $path);
-
-        // Remove surrounding quotes (Single or Double)
-        $clean = trim($clean, ' "\'');
-
-        // Fix Git Bash "Drive Letter" paths (e.g., /c/Windows -> C:/Windows)
-        // Only apply if it looks like a drive path, NOT a UNC path (//Server)
-        if (!str_starts_with($clean, '//') && preg_match('/^\/([a-zA-Z])\/(.*)/', $clean, $matches)) {
-            $drive = strtoupper($matches[1]);
-            $clean = $drive . ':/' . $matches[2];
-        }
-
-        $pharPath = Phar::running(false);
-
-        // Force Absolute Path (Critical for Phar)
-        // If path does not start with '/' (Unix/Root) and does not match 'C:/' (Win)
-        if ($pharPath && !str_starts_with($clean, '/') && !preg_match('/^[a-zA-Z]:\//', $clean)) {
-            // It is relative. Prepend the Current Working Directory.
-            $cwd = str_replace('\\', '/', getcwd());
-            $clean = rtrim($cwd, '/') . '/' . $clean;
-        }
-
-        // Trailing Slash Logic (only for directories)
-        // We use a robust check: is_dir(Unix) OR is_dir(Win)
-        if (!$isDir) {
-            $isDir = is_dir($clean) || is_dir($this->toWinPath($clean));
-        }
-
-        if ($isDir && !str_ends_with($clean, '/')) {
-            $clean .= '/';
-        }
-
-        if (!$isDir && str_ends_with($clean, '/')) {
-            $clean = rtrim($clean, '/');
-        }
-
-        return $clean;
+        return PathTools::sanitize($path, $isDir);
     }
 
-    /**
-     * OUTPUT HELPER
-     * Converts internal forward slashes to Windows backslashes
-     * Used for: .ps1 generation, UNC file checks, and FFmpeg commands.
-     */
     private function toWinPath($path)
     {
-        return str_replace('/', '\\', $path);
+        return PathTools::toWin($path);
     }
 
     /**
@@ -442,44 +399,14 @@ class BatchEncoder
      */
     private function humanSize($bytes)
     {
-        if ($bytes >= 1024 ** 3) {
-            return round($bytes / 1024 ** 3, 2) . ' GB';
-        }
-        if ($bytes >= 1024 ** 2) {
-            return round($bytes / 1024 ** 2, 2) . ' MB';
-        }
-        if ($bytes >= 1024) {
-            return round($bytes / 1024, 2) . ' KB';
-        }
-        return $bytes . ' B';
+        return PathTools::humanSize($bytes);
     }
 
-    /**
-     * HELPER: Robust file size check (tries Unix-style path first, then Windows-style).
-     * Returns bytes, or false when the size cannot be determined (caller skips the filter).
-     */
     private function getFileSize($path)
     {
-        foreach ([$path, $this->toWinPath($path)] as $candidate) {
-            if (!file_exists($candidate)) {
-                continue;
-            }
-
-            // Convert the E_WARNING filesize() raises on failure into a catchable error.
-            set_error_handler(static function ($severity, $message) {
-                throw new ErrorException($message);
-            });
-            try {
-                return filesize($candidate);
-            } catch (ErrorException $e) {
-                echo "  [Skip-Size]: Warning: could not read size of " . basename($candidate)
-                    . " ({$e->getMessage()}). File will not be size-filtered.\n";
-                return false;
-            } finally {
-                restore_error_handler();
-            }
-        }
-        return false;
+        return PathTools::fileSize($path, function ($name, $error) {
+            echo "  [Skip-Size]: Warning: could not read size of {$name} ({$error}). File will not be size-filtered.\n";
+        });
     }
 
     private function validateInputs()
@@ -621,7 +548,7 @@ class BatchEncoder
     private function scanAndGroupTargets()
     {
         $fileSets = [];
-        $foundFiles = $this->collectSourceFiles();
+        $foundFiles = (new SourceCollector())->collect($this->pathInputs, ['mkv', 'mp4'], $this->recursive);
 
         // Grouping Logic
         foreach ($foundFiles as $file) {
@@ -666,308 +593,15 @@ class BatchEncoder
     }
 
     /**
-     * Resolve all --path inputs into a flat list of media files.
-     * Shared by the encode workflows and --scan (which also accepts AVI).
-     */
-    private function collectSourceFiles($srcExts = ['mkv', 'mp4'], $onDir = null, $onWarning = null)
-    {
-        $files = [];
-
-        foreach ($this->pathInputs as $inputPath) {
-            // Robust Check: Try Unix path first, then Windows path
-            $existsFile = is_file($inputPath) || is_file($this->toWinPath($inputPath));
-            $existsDir  = is_dir($inputPath)  || is_dir($this->toWinPath($inputPath));
-
-            if ($existsFile) {
-                $this->info('Source identified as Single File:', " {$inputPath}\n");
-                $files[] = $inputPath;
-            } elseif ($existsDir) {
-                // Remove any trailing slashes since ScanDir adds DIRECTORY_SEPARATOR
-                // Pass Windows-style path to the scanner to ensure UNC compatibility
-                $scanPath = $this->toWinPath(rtrim($inputPath, ' /\\'));
-                $this->info('Scanning:', " {$scanPath} (Recursive: " . ($this->recursive ? 'ON' : 'OFF') . ")\n");
-
-                // ScanDir returns filenames/paths, which we then sanitize back to /
-                $found = ScanDir::scan($scanPath, $srcExts, $this->recursive, $onDir, $onWarning);
-
-                // End the per-directory progress line before the next input.
-                if ($onDir !== null) {
-                    $this->progressText("\n");
-                }
-
-                // ScanDir might return mixed slashes depending on OS; unify them here for safety.
-                foreach (array_map(fn($p) => $this->sanitizePath($p, false), $found) as $file) {
-                    $files[] = $file;
-                }
-            } else {
-                $this->info('Warning:', " Path not found: {$inputPath}\n", '33');
-            }
-        }
-
-        return $files;
-    }
-
-    /**
      * --scan: report each media file's name, size, and resolution.
      */
     private function runScan()
     {
         $exts = $this->scanExtensions ?? ['mkv', 'mp4', 'avi', 'asf', 'mpg', 'wmv'];
-        $files = $this->collectSourceFiles(
-            $exts,
-            function () {
-                $this->progressDot();
-            },
-            function ($dir) {
-                $this->info('Warning:', " Could not read directory: {$dir}\n", '33');
-            },
-        );
+        $console = new Console($this->noColor, $this->csvMode);
+        $sources = new SourceCollector();
 
-        if (empty($files)) {
-            throw new Exception("No valid files found in any provided paths.");
-        }
-
-        // Stable report order across multiple --path inputs (and no duplicates
-        // when the same path is supplied twice).
-        $files = array_values(array_unique($files));
-        usort($files, ['WindowsSort', 'compare']);
-
-        // Probe loop: collect one result object per file.
-        $this->progressLabel('Probing:');
-        $this->progressText(' ');
-        $results = [];
-        foreach ($files as $file) {
-            $entry = new stdClass();
-            $entry->path = $file;
-            $entry->size = $this->getFileSize($file);
-
-            try {
-                $entry->probe = Probe::videoInfo($file);
-            } catch (Exception $e) {
-                // One unreadable file must not abort the whole report.
-                $entry->probe = null;
-            }
-
-            $results[] = $entry;
-            $this->progressDot();
-        }
-        $this->progressText("\n\n");
-
-        // Output loop: format the rows, then print an aligned table.
-        $showFolder = $this->recursive;
-        $rows = [];
-        $folderWidth = strlen('Folder');
-        $nameWidth = strlen('File');
-        $sizeWidth = strlen('Size');
-        $resWidth = strlen('Resolution');
-
-        foreach ($results as $entry) {
-            $sizeText = $entry->size === false ? 'unknown' : $this->humanSize($entry->size);
-
-            if ($entry->probe === null) {
-                $resText = 'unknown';
-            } elseif ($entry->probe['width'] > 0 && $entry->probe['height'] > 0) {
-                $resText = $entry->probe['width'] . 'x' . $entry->probe['height'];
-            } else {
-                $resText = 'no video';
-            }
-
-            $name = basename($entry->path);
-            if ($showFolder) {
-                $folder = $this->relativeFolder($entry->path);
-                $rows[] = [$folder, $name, $sizeText, $resText];
-                $folderWidth = max($folderWidth, strlen($folder));
-            } else {
-                $rows[] = [$name, $sizeText, $resText];
-            }
-            $nameWidth = max($nameWidth, strlen($name));
-            $sizeWidth = max($sizeWidth, strlen($sizeText));
-            $resWidth = max($resWidth, strlen($resText));
-        }
-
-        if ($this->csvMode) {
-            $headers = $showFolder
-                ? ['Folder', 'File', 'Size', 'Resolution']
-                : ['File', 'Size', 'Resolution'];
-            fwrite(STDOUT, $this->csvLine($headers));
-            foreach ($rows as $row) {
-                fwrite(STDOUT, $this->csvLine($row));
-            }
-            return;
-        }
-
-        if ($showFolder) {
-            $header = sprintf(
-                "  %-{$folderWidth}s  %-{$nameWidth}s  %{$sizeWidth}s  %s",
-                'Folder',
-                'File',
-                'Size',
-                'Resolution',
-            );
-            fwrite(STDOUT, $this->colorize($header, '1;33', STDOUT) . "\n");
-
-            $separator = "  " . str_repeat('-', $folderWidth)
-                . "  " . str_repeat('-', $nameWidth)
-                . "  " . str_repeat('-', $sizeWidth)
-                . "  " . str_repeat('-', $resWidth);
-            fwrite(STDOUT, $this->colorize($separator, '2', STDOUT) . "\n");
-            foreach ($rows as [$folder, $name, $sizeText, $resText]) {
-                printf(
-                    "  %-{$folderWidth}s  %-{$nameWidth}s  %{$sizeWidth}s  %s\n",
-                    $folder,
-                    $name,
-                    $sizeText,
-                    $resText,
-                );
-            }
-            return;
-        }
-
-        $header = sprintf("  %-{$nameWidth}s  %{$sizeWidth}s  %s", 'File', 'Size', 'Resolution');
-        fwrite(STDOUT, $this->colorize($header, '1;33', STDOUT) . "\n");
-
-        $separator = "  " . str_repeat('-', $nameWidth)
-            . "  " . str_repeat('-', $sizeWidth)
-            . "  " . str_repeat('-', $resWidth);
-        fwrite(STDOUT, $this->colorize($separator, '2', STDOUT) . "\n");
-
-        foreach ($rows as [$name, $sizeText, $resText]) {
-            printf("  %-{$nameWidth}s  %{$sizeWidth}s  %s\n", $name, $sizeText, $resText);
-        }
-    }
-
-    /**
-     * Folder relative to the matching --path directory (used in recursive scans).
-     * Root-level files report "."; files not under a directory input fall back
-     * to their full directory.
-     */
-    private function relativeFolder($file)
-    {
-        $bestRoot = null;
-        foreach ($this->pathInputs as $input) {
-            $root = rtrim($input, '/');
-            if ($root === '' || strlen($root) >= strlen($file)) {
-                continue;
-            }
-            if (strncasecmp($file, $root, strlen($root)) !== 0) {
-                continue;
-            }
-            if ($file[strlen($root)] !== '/') {
-                continue;
-            }
-            if ($bestRoot === null || strlen($root) > strlen($bestRoot)) {
-                $bestRoot = $root;
-            }
-        }
-
-        if ($bestRoot === null) {
-            return str_replace('/', DIRECTORY_SEPARATOR, dirname($file));
-        }
-
-        $relative = substr($file, strlen($bestRoot) + 1);
-        $folder = dirname($relative);
-
-        return str_replace('/', DIRECTORY_SEPARATOR, $folder);
-    }
-
-    /**
-     * Writes scan notices to stdout, or stderr in CSV mode so stdout stays
-     * machine-parseable. The label is coloured when scan mode is active and
-     * the target stream supports ANSI.
-     */
-    private function info($label, $message, $color = '36')
-    {
-        $stream = $this->csvMode ? STDERR : STDOUT;
-        $text = $this->scanMode ? $this->colorize($label, $color, $stream) : $label;
-        fwrite($stream, $text . $message);
-    }
-
-    /**
-     * Writes progress output immediately; in CSV mode it goes to stderr.
-     */
-    private function progressText($text)
-    {
-        $stream = $this->csvMode ? STDERR : STDOUT;
-        fwrite($stream, $text);
-        fflush($stream);
-    }
-
-    /**
-     * Writes a coloured progress label immediately.
-     */
-    private function progressLabel($label)
-    {
-        $stream = $this->csvMode ? STDERR : STDOUT;
-        fwrite($stream, $this->colorize($label, '36', $stream));
-        fflush($stream);
-    }
-
-    /**
-     * Writes a single progress dot (used by --scan).
-     */
-    private function progressDot()
-    {
-        $stream = $this->csvMode ? STDERR : STDOUT;
-        fwrite($stream, $this->colorize('.', '90', $stream));
-        fflush($stream);
-    }
-
-    /**
-     * Wraps text in an SGR sequence when the target stream supports ANSI.
-     */
-    private function colorize($text, $code, $stream)
-    {
-        if (!$this->supportsColor($stream)) {
-            return $text;
-        }
-        return "\033[{$code}m{$text}\033[0m";
-    }
-
-    /**
-     * ANSI is used only on a terminal, never with NO_COLOR/TERM=dumb, and
-     * never for redirected output.
-     */
-    private function supportsColor($stream)
-    {
-        $key = $stream === STDERR ? 'err' : 'out';
-        if (array_key_exists($key, $this->colorSupport)) {
-            return $this->colorSupport[$key];
-        }
-
-        $enabled = !$this->noColor;
-        $envNoColor = getenv('NO_COLOR');
-        if ($enabled && $envNoColor !== false && $envNoColor !== '') {
-            $enabled = false;
-        }
-        if ($enabled && getenv('TERM') === 'dumb') {
-            $enabled = false;
-        }
-        if ($enabled && (!function_exists('stream_isatty') || !@stream_isatty($stream))) {
-            $enabled = false;
-        }
-        if ($enabled && PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_vt100_support')) {
-            // Best effort: enables VT processing on classic conhost; Windows
-            // Terminal and mintty already understand ANSI.
-            @sapi_windows_vt100_support($stream, true);
-        }
-
-        return $this->colorSupport[$key] = $enabled;
-    }
-
-    /**
-     * Formats one CSV row, quoting only when the field needs it.
-     */
-    private function csvLine(array $fields)
-    {
-        $escaped = [];
-        foreach ($fields as $field) {
-            $field = (string) $field;
-            if (strpbrk($field, ",\"\r\n") !== false) {
-                $field = '"' . str_replace('"', '""', $field) . '"';
-            }
-            $escaped[] = $field;
-        }
-        return implode(',', $escaped) . "\n";
+        (new InfoScan($console, $sources))->run($this->pathInputs, $exts, $this->recursive, $this->csvMode);
     }
 
     /**
