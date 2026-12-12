@@ -1,0 +1,7 @@
+{
+    "src": "./batch-encoder.phar",
+    "dest": "./build",
+    "platform": "windows",
+    "architectures": ["x64"],
+    "filename": "batch-encoder"
+}
