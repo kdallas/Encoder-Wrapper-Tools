@@ -179,6 +179,21 @@ class BatchEncoder
         return str_replace('/', '\\', $path);
     }
 
+    /**
+     * Quotes a value for safe interpolation into a generated PowerShell script.
+     * Single-quoted PowerShell strings do not expand $ or backticks; embedded
+     * single quotes are doubled.
+     */
+    private function psQuote($value)
+    {
+        $value = str_replace("'", "''", (string) $value);
+        // PowerShell passes the single-quoted string as one native argument, but the
+        // Windows CRT parser still treats embedded double quotes as delimiters, so
+        // escape them for native tools (ffmpeg, mkvmerge).
+        $value = str_replace('"', '\\"', $value);
+        return "'" . $value . "'";
+    }
+
     private function parseArguments($argv)
     {
         // Env Var Check (Legacy support for single path)
@@ -601,14 +616,16 @@ class BatchEncoder
      */
     private function generateCustomMuxFiles($fileSets)
     {
-        // Read Params
+        // Read Params. Trusted input: the user-authored args are passed through verbatim.
         $rawParams = file_get_contents($this->customMuxFile);
         // Collapse newlines into spaces
         $cleanParams = trim(preg_replace('/\s+/', ' ', $rawParams));
 
         // Ensure Directory
         if (!is_dir($this->jobPath)) {
-            mkdir($this->jobPath, 0777, true);
+            if (!mkdir($this->jobPath, 0777, true)) {
+                throw new Exception("Failed to create custom mux job directory: " . $this->jobPath);
+            }
         }
 
         $mergeBat = $this->jobPath . $this->prefixInput . '_mux.ps1';
@@ -625,7 +642,7 @@ class BatchEncoder
 
             $inputArgs = "";
             foreach ($sources as $src) {
-                $inputArgs .= sprintf(' -i "%s"', $this->toWinPath($src));
+                $inputArgs .= sprintf(' -i %s', $this->psQuote($this->toWinPath($src)));
             }
 
             // Output File Logic:
@@ -635,11 +652,11 @@ class BatchEncoder
             $finalMkv = $this->wrkPath . $originalName . '.mkv';
 
             $cmd = sprintf(
-                '%s %s %s "%s"' . "\n",
+                '%s %s %s %s' . "\n",
                 $encCmd,
                 $inputArgs,
                 $cleanParams,
-                $this->toWinPath($finalMkv),
+                $this->psQuote($this->toWinPath($finalMkv)),
             );
 
             echo "Queuing Custom Mux: $originalName (" . count($sources) . " sources)\n";
@@ -654,12 +671,14 @@ class BatchEncoder
      */
     private function generateCustomPropsFiles($files)
     {
-        // Read Params (strip newlines)
+        // Read Params (strip newlines). Trusted input: passed through verbatim.
         $rawParams = file_get_contents($this->customPropsFile);
         $cleanParams = trim(preg_replace('/\s+/', ' ', $rawParams));
 
         if (!is_dir($this->jobPath)) {
-            mkdir($this->jobPath, 0777, true);
+            if (!mkdir($this->jobPath, 0777, true)) {
+                throw new Exception("Failed to create custom props job directory: " . $this->jobPath);
+            }
         }
 
         $propBat = $this->jobPath . $this->prefixInput . '_props.ps1';
@@ -675,16 +694,16 @@ class BatchEncoder
 
             // 1. Copy Source -> Output
             $copyCmd = sprintf(
-                'Copy-Item "%s" "%s"',
-                $this->toWinPath($sourcePath),
-                $this->toWinPath($finalMkv),
+                'Copy-Item %s %s',
+                $this->psQuote($this->toWinPath($sourcePath)),
+                $this->psQuote($this->toWinPath($finalMkv)),
             );
 
             // 2. Run PropEdit on Output
             $editCmd = sprintf(
-                '%s "%s" %s',
+                '%s %s %s',
                 $toolCmd,
-                $this->toWinPath($finalMkv),
+                $this->psQuote($this->toWinPath($finalMkv)),
                 $cleanParams,
             );
 
@@ -882,22 +901,22 @@ class BatchEncoder
 
                     // Added -map_chapters -1 to prevent chapters in sub file
                     $subJobs .= sprintf(
-                        '%s -i "%s" -map 0:%d -c copy -map_chapters -1 "%s"' . "\n",
+                        '%s -i %s -map 0:%d -c copy -map_chapters -1 %s' . "\n",
                         $this->toWinPath(Config::get('AUD_ENC')),
-                        $this->toWinPath($cleanPath),
+                        $this->psQuote($this->toWinPath($cleanPath)),
                         $sub['index'],
-                        $this->toWinPath($subOut),
+                        $this->psQuote($this->toWinPath($subOut)),
                     );
 
                     // Add to Muxer. The extraction above keeps a single stream, so the
                     // subtitle is track ID 0 within its own file.
                     $mkvSubInputs .= sprintf(
-                        ' -D -A --language 0:%s --default-track-flag 0:0 "%s"',
+                        ' -D -A --language 0:%s --default-track-flag 0:0 %s',
                         $sub['lang'],
-                        $this->toWinPath($subOut),
+                        $this->psQuote($this->toWinPath($subOut)),
                     );
                     $subInputCount++;
-                    $subClean  .= sprintf('Remove-Item "%s"' . "\n", $this->toWinPath($subOut));
+                    $subClean  .= sprintf('Remove-Item %s' . "\n", $this->psQuote($this->toWinPath($subOut)));
 
                     echo "  [Subtitle]: Keeping Track {$sub['index']} ({$sub['lang']}" . ($sub['forced'] ? ' Forced' : '') . ")\n";
                 }
@@ -930,31 +949,19 @@ class BatchEncoder
             foreach ($keepTracks as $track) {
                 $audMapStr .= " -map 0:{$track['index']}";
 
-                // 1. Fetch exact codec, channels and bitrate for THIS specific track
-                // FIX: Removed "0:" from the stream specifier
-                $probeCmd = sprintf(
-                    '%s -v error -select_streams %d -show_entries stream=codec_name,channels,bit_rate -of csv=p=0 "%s"',
-                    $this->toWinPath(Config::get('FFPROBE')),
-                    $track['index'],
-                    $this->toWinPath($cleanPath),
-                );
-
-                $probeOutput = [];
-                exec($probeCmd, $probeOutput);
-
-                $trackCodec = $srcCodec; // fallback
-                $trackCh = $srcCh;       // fallback
+                // Per-track facts come from the pass-1 Probe; no second ffprobe needed.
+                $trackCodec = strtolower($track['codec'] ?? '');
+                if ($trackCodec === '') {
+                    $trackCodec = $srcCodec;
+                }
+                $trackCh = intval($track['channels'] ?? 0);
+                if ($trackCh === 0) {
+                    // Malformed/unknown channel count: fall back to the first track's value.
+                    $trackCh = $srcCh;
+                }
                 $srcBps = isset($track['bit_rate']) && $track['bit_rate'] > 0
                     ? intval($track['bit_rate'])
                     : null;
-                if (!empty($probeOutput) && strpos($probeOutput[0], ',') !== false) {
-                    $parts = explode(',', $probeOutput[0]);
-                    $trackCodec = strtolower(trim($parts[0]));
-                    $trackCh = intval(trim($parts[1] ?? 0));
-                    if ($srcBps === null && isset($parts[2]) && is_numeric(trim($parts[2]))) {
-                        $srcBps = intval(trim($parts[2]));
-                    }
-                }
                 // Containers without statistics tags may report N/A; sample packets once.
                 if ($srcBps === null && $trackCh > 0 && $trackCh <= 2) {
                     $srcBps = $this->estimateAudioBitrate($cleanPath, $track['index']);
@@ -1171,7 +1178,7 @@ class BatchEncoder
                 $transfer = $isHlg ? 'arib-std-b67' : 'smpte2084';
                 $colorParams = "--transfer {$transfer} --colorprim bt2020 --colormatrix bt2020nc";
                 if (!empty($probeData['hdr_mastering'])) {
-                    $hdrParams = '--master-display "' . $probeData['hdr_mastering'] . '"';
+                    $hdrParams = '--master-display ' . $this->psQuote($probeData['hdr_mastering']);
                 }
                 if (!empty($probeData['max_cll'])) {
                     $fall = $probeData['max_fall'] ?? '0';
@@ -1208,17 +1215,17 @@ class BatchEncoder
             if (!$isVideoCopy) {
                 // Video Encode Job
                 $videoJob = sprintf(
-                    '%s %s -i "%s" -o "%s"' . "\n",
+                    '%s %s -i %s -o %s' . "\n",
                     $this->toWinPath(Config::get('VID_ENC')),
                     $currentVidOptions,
-                    $this->toWinPath($cleanPath),
-                    $this->toWinPath($outVid),
+                    $this->psQuote($this->toWinPath($cleanPath)),
+                    $this->psQuote($this->toWinPath($outVid)),
                 );
 
                 // No pre-mux: mkvmerge reads the raw HEVC directly for the final mux and
                 // derives the frame rate from the SPS VUI, which is what the old
                 // intermediate existed to provide.
-                $cleanJob .= sprintf('Remove-Item "%s"' . "\n", $this->toWinPath($outVid));
+                $cleanJob .= sprintf('Remove-Item %s' . "\n", $this->psQuote($this->toWinPath($outVid)));
             } else {
                 echo $isVidPassthrough
                     ? "  [Video]: Vid-Only Passthrough (skip-size match). Skipping Encode.\n"
@@ -1228,19 +1235,19 @@ class BatchEncoder
             $metaArgs = "";
             if ($this->titleInput !== null) {
                 // Determine title arg (empty string strips it)
-                $metaArgs = sprintf(' -metadata title="%s"', $this->titleInput);
+                $metaArgs = sprintf(' -metadata title=%s', $this->psQuote($this->titleInput));
             }
 
             // Audio Job (Updated with multi-track Maps)
             $audioJob = sprintf(
-                '%s -i "%s" %s %s %s %s "%s"' . "\n",
+                '%s -i %s %s %s %s %s %s' . "\n",
                 $this->toWinPath(Config::get('AUD_ENC')),
-                $this->toWinPath($cleanPath),
+                $this->psQuote($this->toWinPath($cleanPath)),
                 $audMapStr,    // Map specific tracks
                 $finalAudOptsStr, // Injects dynamic mapped options (-c:a:0... -filter:a:1...)
                 $audDispStr,   // Set flags
                 $metaArgs,
-                $this->toWinPath($outAud),
+                $this->psQuote($this->toWinPath($outAud)),
             );
 
             // Mux Job (mkvmerge)
@@ -1266,19 +1273,19 @@ class BatchEncoder
                 // is also coming from the source (--video=copy with --aud-only) the file is
                 // opened once rather than twice, which is what the ffmpeg path did.
                 $mkvInputs .= sprintf(
-                    ' %s%s --default-track-flag 0:1 --language 0:%s%s "%s"',
+                    ' %s%s --default-track-flag 0:1 --language 0:%s%s %s',
                     $isAudPassthrough ? '-S' : '-A -S',
                     $isAudPassthrough ? $audSelArg : '',
                     $videoLangArg,
                     $isAudPassthrough ? $audPassMkvOpts : '',
-                    $this->toWinPath($cleanPath),
+                    $this->psQuote($this->toWinPath($cleanPath)),
                 );
             } else {
                 // Encoded Video: the raw HEVC file itself.
                 $mkvInputs .= sprintf(
-                    ' --default-track-flag 0:1 --language 0:%s "%s"',
+                    ' --default-track-flag 0:1 --language 0:%s %s',
                     $videoLangArg,
-                    $this->toWinPath($outVid),
+                    $this->psQuote($this->toWinPath($outVid)),
                 );
             }
 
@@ -1289,10 +1296,10 @@ class BatchEncoder
                     // $audSelArg carries the selected IDs (or nothing on probe failure,
                     // matching the old -map 1:a fallback).
                     $mkvInputs .= sprintf(
-                        ' -D -S%s%s "%s"',
+                        ' -D -S%s%s %s',
                         $audSelArg,
                         $audPassMkvOpts,
-                        $this->toWinPath($cleanPath),
+                        $this->psQuote($this->toWinPath($cleanPath)),
                     );
                 }
                 // else: the combined case already opened the source above.
@@ -1301,7 +1308,7 @@ class BatchEncoder
                 // not pass -map_chapters -1, so ffmpeg copies the source's chapters into the
                 // .mka, and mkvmerge merges chapters from every input — which would double
                 // them. ffmpeg's -map_chapters picked one input and ignored the rest.
-                $mkvInputs .= sprintf(' -D -S --no-chapters%s "%s"', $audMkvOpts, $this->toWinPath($outAud));
+                $mkvInputs .= sprintf(' -D -S --no-chapters%s %s', $audMkvOpts, $this->psQuote($this->toWinPath($outAud)));
             }
 
             // 3. Subtitle Inputs
@@ -1315,8 +1322,8 @@ class BatchEncoder
             // (tagless) intermediate.
             if (!$isVideoCopy && !$isAudPassthrough) {
                 $mkvInputs .= sprintf(
-                    ' -D -A -S --no-global-tags --no-track-tags "%s"',
-                    $this->toWinPath($cleanPath),
+                    ' -D -A -S --no-global-tags --no-track-tags %s',
+                    $this->psQuote($this->toWinPath($cleanPath)),
                 );
             }
 
@@ -1342,14 +1349,14 @@ class BatchEncoder
             // Title (an empty string strips it)
             $titleArg = "";
             if ($this->titleInput !== null) {
-                $titleArg = sprintf(' --title "%s"', $this->titleInput);
+                $titleArg = sprintf(' --title %s', $this->psQuote($this->titleInput));
             }
 
             // Generate Final Command
             $muxerJob = sprintf(
-                '%s -o "%s"%s%s%s' . "\n",
+                '%s -o %s%s%s%s' . "\n",
                 $muxCmd,
-                $this->toWinPath($finMkv),
+                $this->psQuote($this->toWinPath($finMkv)),
                 $titleArg,
                 $trackOrderArg,
                 $mkvInputs,
@@ -1357,7 +1364,7 @@ class BatchEncoder
 
             // Remaining Cleanup
             if (!$isAudPassthrough) {
-                $cleanJob .= sprintf('Remove-Item "%s"' . "\n", $this->toWinPath($outAud));
+                $cleanJob .= sprintf('Remove-Item %s' . "\n", $this->psQuote($this->toWinPath($outAud)));
             }
             $cleanJob .= $subClean;
 
@@ -1401,7 +1408,7 @@ class BatchEncoder
     private function estimateAudioBitrate($filePath, $streamIndex)
     {
         $cmd = sprintf(
-            '"%s" -v error -select_streams %d -read_intervals "%%+#500" -show_entries "packet=size,duration_time" -print_format json "%s" 2>&1',
+            '"%s" -v error -select_streams %d -read_intervals "%%+#500" -show_entries "packet=size,duration_time" -print_format json "%s"',
             $this->toWinPath(Config::get('FFPROBE')),
             $streamIndex,
             $this->toWinPath($filePath),

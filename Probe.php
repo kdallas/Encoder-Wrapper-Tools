@@ -23,7 +23,7 @@ class Probe
         // We removed the restrictive "show_entries" filter for streams.
         // We now use -show_streams -show_chapters to get EVERYTHING (including tags/language).
         $cmd1 = sprintf(
-            '"%s" -hide_banner -loglevel warning -print_format json -show_chapters -show_streams -i "%s" 2>&1',
+            '"%s" -hide_banner -loglevel warning -print_format json -show_chapters -show_streams -i "%s"',
             $ffprobe,
             $filePath,
         );
@@ -32,7 +32,7 @@ class Probe
         // --- PASS 2: HDR Data (Packets) ---
         // We scan 50 packets to find the Video Frame Side Data (Mastering Display Metadata).
         $cmd2 = sprintf(
-            '"%s" -hide_banner -loglevel warning -print_format json -show_frames -read_intervals "%%+#50" -show_entries "frame=side_data_list" -i "%s" 2>&1',
+            '"%s" -hide_banner -loglevel warning -print_format json -show_frames -read_intervals "%%+#50" -show_entries "frame=side_data_list" -i "%s"',
             $ffprobe,
             $filePath,
         );
@@ -245,13 +245,22 @@ class Probe
     private static function getJsonOutput($cmd)
     {
         $rawOutput = shell_exec($cmd);
+        if ($rawOutput === null || $rawOutput === '') {
+            return null;
+        }
+
         $first = strpos($rawOutput, '{');
         $last  = strrpos($rawOutput, '}');
         if ($first === false || $last === false) {
             return null;
         }
+
         $json = substr($rawOutput, $first, ($last - $first + 1));
-        return json_decode($json);
+        $decoded = json_decode($json);
+        if (json_last_error() !== JSON_ERROR_NONE) {
+            return null;
+        }
+        return $decoded;
     }
 
     private static function formatMasteringString($sd)

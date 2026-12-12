@@ -18,10 +18,10 @@ class ScanDir
 
         // Check we have minimum parameters
         if (!$args = func_get_args()) {
-            die("Must provide a path string or array of path strings");
+            throw new Exception("Must provide a path string or array of path strings");
         }
         if (gettype($args[0]) != "string" && gettype($args[0]) != "array") {
-            die("Must provide a path string or array of path strings");
+            throw new Exception("Must provide a path string or array of path strings");
         }
 
         // Check if recursive scan | default action: no sub-directories
@@ -60,8 +60,7 @@ class ScanDir
         }
 
         if ($path_errors) {
-            echo "The following directories do not exist:\n";
-            die(var_dump($path_errors));
+            throw new Exception("The following directories do not exist: " . implode(', ', $path_errors));
         }
     }
 
@@ -70,6 +69,10 @@ class ScanDir
     {
         $result = [];
         $root = scandir($dir);
+        if ($root === false) {
+            echo "Warning: Could not read directory: {$dir}\n";
+            return [];
+        }
         foreach ($root as $value) {
             if ($value === '.' || $value === '..') {
                 continue;
@@ -81,8 +84,8 @@ class ScanDir
                 continue;
             }
             if (self::$recursive) {
-                foreach (self::find_contents($dir . DIRECTORY_SEPARATOR . $value) as $value) {
-                    self::$files[] = $result[] = $value;
+                foreach (self::find_contents($dir . DIRECTORY_SEPARATOR . $value) as $found) {
+                    self::$files[] = $result[] = $found;
                 }
             }
         }

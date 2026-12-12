@@ -44,6 +44,7 @@ There is no test suite, linter, or package manager (no composer.json). The only 
 - Internally, all paths use forward slashes (`C:/path/file.mkv`).
 - `sanitizePath()` normalizes: backslashes → forward, strips quotes, converts Git Bash `/c/path` → `C:/path`, resolves relative paths against CWD for Phar compatibility.
 - `toWinPath()` converts back to backslashes only at the output boundary (`.ps1` content, tool invocation).
+- Generated `.ps1` content quotes paths and titles with `psQuote()` — PowerShell single-quoted strings with `'` doubled and `"` escaped as `\"` for the Windows CRT/native argument parser. The PHP `exec()`/`shell_exec()` probes keep cmd.exe-style double quotes.
 - File-existence/size checks try the Unix-style path first, then the Windows-style path.
 
 ## Muxing: why the final mux is mkvmerge
@@ -105,7 +106,7 @@ ffmpeg -v error -i out.mkv -map 0:v -c copy -f hevc - | md5sum
 ffmpeg -v error -i out.mkv -map 0:a -f s16le - | md5sum
 ```
 
-Compare those hashes against the reference, then use `mkvmerge -J` for duration, track flags/languages, chapters and attachments. Note `mkvmerge -J` reports tags only as `num_entries` — use `mkvmerge -i` for tag counts. File size and container duration will differ between muxers by ~0.1%; identical payload hashes are what matter.
+Compare those hashes against the reference, then use `mkvmerge -J` for duration, track flags/languages, chapters and attachments. Note `mkvmerge -J` reports tags only as `num_entries` — use `mkvmerge -i` for tag counts, and `mkvinfo` for actual tag contents (`mkvmerge -J` has reported global tags unreliably, observed on v103). File size and container duration will differ between muxers by ~0.1%; identical payload hashes are what matter.
 
 ## Code formatting
 
