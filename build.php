@@ -11,13 +11,13 @@ if (file_exists($pharFile)) {
 // Initialize Phar
 $phar = new Phar($pharFile);
 
-// Add class files
+// Add entry point and class files
 $phar->addFile('run.php');
-$phar->addFile('BatchEncoder.php');
-$phar->addFile('Config.php');
-$phar->addFile('Probe.php');
-$phar->addFile('Profiles.php');
-$phar->addFile('ScanDir.php');
+$phar->addFile('classes/BatchEncoder.php');
+$phar->addFile('classes/Config.php');
+$phar->addFile('classes/Probe.php');
+$phar->addFile('classes/Profiles.php');
+$phar->addFile('classes/ScanDir.php');
 
 // Exclude the build script itself
 if (isset($phar['build.php'])) {

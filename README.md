@@ -39,7 +39,7 @@ It automates the complex chain of **Video Encoding** (NVEnc/HEVC), **Audio Proce
 
 ## **Configuration**
 
-The system is configured via `.env.yaml` with fallback to paths in `Config.php`. Ensure the following paths are correct for your environment:
+The system is configured via `.env.yaml` with fallback to paths in `classes/Config.php`. Ensure the following paths are correct for your environment:
 
 - **Tools**: Define absolute paths for MKV_MRG, MKV_PED, VID_ENC, AUD_ENC, and FFPROBE.
 - **Default Paths**: Set DEFAULT_WRK_PATH for temporary/final media files and DEFAULT_JOB_PATH for the generated scripts.
@@ -59,7 +59,7 @@ DEFAULT_WRK_PATH: "E:/temp/"
 DEFAULT_JOB_PATH: "./output/"
 ```
 
-`Config.php`:
+`classes/Config.php`:
 ```php
 class Config
 {

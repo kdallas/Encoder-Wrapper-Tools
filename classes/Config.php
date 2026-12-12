@@ -40,8 +40,9 @@ class Config
             // PHAR MODE: Get the directory where the .phar file is located
             $baseDir = dirname($pharPath);
         } else {
-            // STANDARD MODE: Get the directory where this script resides
-            $baseDir = __DIR__;
+            // STANDARD MODE: The project root is the parent of classes/,
+            // where this file and .env.yaml live.
+            $baseDir = dirname(__DIR__);
         }
 
         // Check for .env file

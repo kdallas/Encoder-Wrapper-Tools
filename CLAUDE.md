@@ -18,11 +18,13 @@ php run.php --path="..." --prefix=...
 php build.php
 ```
 
-There is no test suite, linter, or package manager (no composer.json). The only build step is `php build.php`, which packages the PHP files into `batch-encoder.phar` with `run.php` as stub. Verify changes by running `php run.php` against a temp directory of dummy/real media files and inspecting the generated `.ps1` output.
+There is no test suite, linter, or package manager (no composer.json). The only build step is `php build.php`, which packages `run.php` and `classes/` into `batch-encoder.phar` with `run.php` as stub. Verify changes by running `php run.php` against a temp directory of dummy/real media files and inspecting the generated `.ps1` output.
 
 ## Architecture
 
-**Entry point & autoloading:** `run.php` uses `spl_autoload_register` to load classes by filename from the same directory. It instantiates `BatchEncoder` with `$argv` and calls `->run()`.
+**Layout:** only `run.php` and `build.php` are executable PHP in the project root; every class lives in `classes/` as `<ClassName>.php`.
+
+**Entry point & autoloading:** `run.php` uses `spl_autoload_register` to load classes by filename from `classes/` (resolved via `__DIR__`, so it works from any CWD and inside the Phar). It instantiates `BatchEncoder` with `$argv` and calls `->run()`.
 
 **Core classes:**
 
@@ -32,7 +34,7 @@ There is no test suite, linter, or package manager (no composer.json). The only 
 | `Probe` | Runs `ffprobe` in two passes: (1) JSON stream/chapter metadata — including the Dolby Vision configuration record and each audio track's `bit_rate`/`BPS` tag — and (2) frame side-data for HDR mastering display metadata. Returns unified array; returns null on unparseable files (callers fall back to defaults and continue). |
 | `Profiles` | Static `getVideo()`/`getAudio()` returning profile key → argument strings. Callable profiles accept dynamic overrides from `--q`, `--bitrate`, `--bitaud*`. `formatVideoExtraArgs()` separates video-specific args from audio-specific args. |
 | `ScanDir` | Recursive or flat directory scanner filtered by extension (mkv, mp4). Static state — call `ScanDir::scan($path, $exts, $recursive)`. |
-| `Config` | Static config loader; hardcoded defaults overlaid by `.env.yaml` (gitignored, resolved alongside the script or via `Phar::running(false)` when packaged). |
+| `Config` | Static config loader; hardcoded defaults overlaid by `.env.yaml` (gitignored, resolved from the project root — `dirname(__DIR__)` — or alongside the `.phar` via `Phar::running(false)` when packaged). |
 
 **Three workflows, dispatched by `BatchEncoder::run()`** (user-facing behavior documented in README):
 
