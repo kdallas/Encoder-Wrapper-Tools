@@ -17,10 +17,10 @@ It automates the complex chain of **Video Encoding** (NVEnc/HEVC), **Audio Proce
 - **Multi-Source "Assembler" Mode**: Can scan multiple input paths simultaneously (`--path="A/" --path="B/"`) and group files by fuzzy filename matching to merge video from one source with audio/subs from another.
 - **Custom Muxing Engine**: Supports "Passthrough" mode where complex `ffmpeg` mapping logic (maps, dispositions, metadata) is read from a text file and applied to batches of files.
 - **Metadata Editing**: Includes a mode for `mkvpropedit` to perform in-place updates of track flags and titles without full file remuxing.
-- **Intelligent HDR Handling**: Detects HDR10 metadata (Mastering Display Metadata) and automatically configures NVEncC with correct transfer characteristics and color matrices. Dolby Vision profile/RPU metadata is detected and copied through the encode, so DV survives the transcode.
+- **Intelligent HDR Handling**: Detects HDR10 metadata (Mastering Display Metadata, MaxCLL/MaxFALL) and automatically configures NVEncC with correct transfer characteristics and color matrices. Dolby Vision profile/RPU metadata is detected and copied through the encode, so DV survives the transcode.
 - **Smart Audio Logic**: Analyzes source audio streams **per-track**; if the source is already Opus or AAC and matches the target profile (e.g., Opus 2.0 -> Opus 2.0), it defaults to a lossless copy (`.mka`) instead of re-encoding. Supports mixed-format outputs (e.g., keeping an AC-3 commentary with `--audio-track=1:copy` while encoding DTS 5.1 to Opus).
 - **Subtitle & Chapter Extraction**: Preserves original chapters and extracts English-language subtitles while filtering out SDH (Hearing Impaired) tracks.
-- **Dynamic Video Spec Selection**: Automatically calculates the appropriate H.265 level (4.1 for 1080p, 5.0 for 4K) based on output resolution.
+- **Encoder-Level Automation**: Video level is left to NVEncC (`--level auto`) for every encoding profile; resize/crop/VPP modifiers are folded into the encode automatically.
 - **Modular Script Generation**: Creates separated PowerShell scripts (`_vid`, `_aud`, `_sub`, `_mux`, `_del`) for modular execution.
 - **Git Bash / Windows Friendly:** Accepts paths in both Windows (`C:\Path`) and Git Bash (`/c/Path`) formats.
 - **Video Post-Processing (VPP)**: Built-in support for debanding and edge-leveling filters.
@@ -122,6 +122,7 @@ Run the application from the terminal using the following syntax:
 | `--langs` | Comma-separated language codes. Only matching audio tracks are kept and encoded (e.g., `--langs=eng,jpn`). Matching is the same as `--default-lang`: case-insensitive, regional variants (`en-US` matches `en`), and 2/3-letter ISO prefixes (`en` matches `eng`). If nothing matches, all tracks are kept with a warning. Default: keep all tracks. |
 | `--default-lang` | Marks the first audio track matching this language as the default track in each output file (e.g., `--default-lang=eng`). In each file, only the first match is flagged. Falls back to the source file's own default flag when unset. Disables the default-audio prompt. |
 | `--prompt-default` | Forces the default-audio prompt even when stdin is not a terminal (e.g. `echo 2 \| ./run.php ... --prompt-default`). Normally the prompt appears automatically only when stdin is a terminal. The chosen track is moved to audio track 1 and flagged default; enter `0` or press Enter to skip. |
+| *(any other `--flag`)* | **Passthrough to NVEncC** (standard encode workflow). Any `--flag[=value]` that does not match a known option above is collected and passed to NVEncC as `--flag value`, quoted where needed, or as a bare switch for `--flag`. Known audio keys (`--bitaud*`, `--abitrate`, `--audio-track`) are filtered out so they never reach the video encoder. Examples: `--tune=uhq`, `--vpp-edgelevel="strength=4,threshold=28"`. |
 
 <br>
 
@@ -183,6 +184,7 @@ This mode allows you to modify file headers (Default flags, Track Names) in-plac
 
 - **2pass**: Variable Bitrate (VBR) targeting a specific bitrate (default: 1200).
 - **cqp**: Constant Quality mode (default Q: 20) using 10-bit depth.
+- **basic**: Same VBR encode as `2pass`, but trims the non-essential extras (temporal AQ, lookahead, etc.) for a faster/lighter encode. Accepts `--bitrate`/`--bitvid`.
 - **copy**: Passthrough mode. Copies the video stream as-is without encoding.
 
 ### **Audio Profiles**
@@ -192,6 +194,7 @@ This mode allows you to modify file headers (Default flags, Track Names) in-plac
 - **opus-pans**: Downmixes to stereo at 128Kb with a center channel volume boost.
 - **opus-mono**: Encodes to 1.0 channel Opus at 64Kb (or the source-derived target). Selected automatically for mono sources under `default`.
 - **opus-stereo**: Encodes to 2.0 channel Opus at 100Kb (or the source-derived target).
+- **aac-opus**: Generic Opus encode (relies on `--abitrate`/`--bitaud`, default 224Kb) with no channel mapping. Unlike the other encoding profiles, an AAC source is encoded to Opus rather than copied — use it when you specifically want Opus regardless of the source codec.
 - **copy**: Directly copies the source audio stream (wraps in `.mka` container).
 - **default**: Smart Encode (Opus 5.1, stereo, or mono depending on source). For ≤2ch tracks, the target bitrate is derived from the source track.
 
@@ -200,7 +203,7 @@ This mode allows you to modify file headers (Default flags, Track Names) in-plac
 - Both "upmix" and downmix checks ensure the source and target aren't the same channel layout or trying to increase channels (e.g. 2.0 to 5.1).
 - Mono sources stay mono in automatic mode — the `default` profile selects `opus-mono` instead of forcing a stereo upmix.
 - For auto-encoded ≤2ch tracks, the Opus target is half the source track's bitrate, clamped to 48–96 kbps for mono and 64–192 kbps for stereo. Explicit `--bitaud-20`/`--bitaud`/`--abitrate` values override this, and `--audio-track=<source-index>:<bitrate>` overrides everything for a single track. Use `--audio-track=<source-index>:copy` to keep that track untouched (passthrough) while the rest are encoded. If the container carries no bitrate metadata, it is sampled from the track's packets; if that fails, the fixed defaults (100Kb stereo, 64Kb mono) are used.
-- Similarly, if the source is AAC and the number of channels isn't changing from 5.1 to 2.0 -- then **Copy Mode** is used. This is due to the performance of AAC and Opus being comparable for little yielded improvement in compression.
+- Similarly, if the source is AAC and the number of channels isn't changing from 5.1 to 2.0 -- then **Copy Mode** is used (the `aac-opus` profile is the exception: it encodes AAC to Opus instead of switching to copy). This is due to the performance of AAC and Opus being comparable for little yielded improvement in compression.
 
 ### **Default Audio Selection**
 - When none of the kept audio tracks is flagged default, an interactive run prompts for one. The chosen track is moved to the first audio position and flagged default; the remaining tracks keep their source order.
