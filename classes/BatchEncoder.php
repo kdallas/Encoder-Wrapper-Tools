@@ -9,6 +9,7 @@ class BatchEncoder
     private $customPropsFile = "";
     private $titleInput = null;
     private $recursive = false;
+    private $scanMode = null;       // --scan[=res]: report media info instead of generating scripts
     private $skipSizeBytes = 0;      // Files smaller than this are skipped (0 = disabled)
     private $vidOnly = false;        // --vid-only: rescue skip-size matches, skip VIDEO encode (mux source video)
     private $audOnly = false;        // --aud-only: rescue skip-size matches, skip AUDIO encode (mux source audio)
@@ -70,8 +71,10 @@ class BatchEncoder
             $this->parseArguments($argv);
             $this->validateInputs();
 
-            // Only resolve profiles if NOT doing a custom job
-            if (empty($this->customMuxFile) && empty($this->customPropsFile)) {
+            // Only resolve profiles if NOT scanning and NOT doing a custom job
+            if ($this->scanMode !== null) {
+                echo "Mode: Info Scan ({$this->scanMode})\n";
+            } elseif (empty($this->customMuxFile) && empty($this->customPropsFile)) {
                 $this->resolveProfiles();
             } else {
                 echo "Mode: Custom Job (skipping profile resolution)\n";
@@ -93,6 +96,12 @@ class BatchEncoder
     public function run()
     {
         try {
+            // Info scan: report media details to stdout instead of generating scripts.
+            if ($this->scanMode !== null) {
+                $this->runScan();
+                return;
+            }
+
             // Group files by normalized filename (e.g. "S01E01" -> [Path1, Path2])
             $fileSets = $this->scanAndGroupTargets();
 
@@ -274,6 +283,10 @@ class BatchEncoder
                 $this->audOnly = true;
             } elseif ($arg === '--prompt-default') {
                 $this->forcePromptDefault = true;
+            } elseif ($arg === '--scan' || str_starts_with($arg, '--scan=')) {
+                // Optional value: bare --scan implies the default "res" mode.
+                $mode = $arg === '--scan' ? '' : substr($arg, 7);
+                $this->scanMode = strtolower($mode === '' ? 'res' : $mode);
             } elseif ($arg === '--recursive') {
                 $this->recursive = true;
             } elseif (isset(self::VALUE_FLAGS[$arg])) {
@@ -389,7 +402,13 @@ class BatchEncoder
         if ($bytes >= 1024 ** 3) {
             return round($bytes / 1024 ** 3, 2) . ' GB';
         }
-        return round($bytes / 1024 ** 2, 2) . ' MB';
+        if ($bytes >= 1024 ** 2) {
+            return round($bytes / 1024 ** 2, 2) . ' MB';
+        }
+        if ($bytes >= 1024) {
+            return round($bytes / 1024, 2) . ' KB';
+        }
+        return $bytes . ' B';
     }
 
     /**
@@ -425,6 +444,35 @@ class BatchEncoder
         if (empty($this->pathInputs)) {
             throw new Exception("Missing --path value(s)");
         }
+
+        // Scan mode is the only mode that does not require --prefix (or profiles).
+        if ($this->scanMode !== null) {
+            $conflicts = [];
+            if (!empty($this->customMuxFile)) {
+                $conflicts[] = '--custom-mux';
+            }
+            if (!empty($this->customPropsFile)) {
+                $conflicts[] = '--custom-props';
+            }
+            if ($this->skipSizeBytes > 0) {
+                $conflicts[] = '--skip-size';
+            }
+            if ($this->vidOnly) {
+                $conflicts[] = '--vid-only';
+            }
+            if ($this->audOnly) {
+                $conflicts[] = '--aud-only';
+            }
+            if (!empty($conflicts)) {
+                throw new Exception("--scan cannot be combined with: " . implode(', ', $conflicts));
+            }
+
+            if (!in_array($this->scanMode, ['res'], true)) {
+                throw new Exception("Unknown --scan mode '{$this->scanMode}'. Supported modes: res");
+            }
+            return;
+        }
+
         if (empty($this->prefixInput)) {
             throw new Exception("Missing --prefix value");
         }
@@ -526,6 +574,57 @@ class BatchEncoder
     private function scanAndGroupTargets()
     {
         $fileSets = [];
+        $foundFiles = $this->collectSourceFiles();
+
+        // Grouping Logic
+        foreach ($foundFiles as $file) {
+            // Skip-Size Filter: exclude files smaller than the user-defined limit
+            if ($this->skipSizeBytes > 0) {
+                $size = $this->getFileSize($file);
+                if ($size !== false && $size < $this->skipSizeBytes) {
+                    // Companion flags rescue the file: scripts are still generated,
+                    // but one stream is passed through from the source instead of encoded.
+                    if ($this->vidOnly || $this->audOnly) {
+                        $this->skipMatchedPaths[$file] = true;
+                        $mode = $this->vidOnly
+                            ? 'rescued (vid-only: video encode skipped, final mux keeps source video)'
+                            : 'rescued (aud-only: audio encode skipped, final mux keeps source audio)';
+                        echo "  [Skip-Size]: " . basename($file) . " (" . $this->humanSize($size)
+                            . " < " . $this->humanSize($this->skipSizeBytes) . ") - $mode\n";
+                    } else {
+                        echo "  [Skip-Size]: " . basename($file) . " (" . $this->humanSize($size)
+                            . " < " . $this->humanSize($this->skipSizeBytes) . ") - skipped\n";
+                        continue;
+                    }
+                }
+            }
+            $info = pathinfo($file);
+            $baseName = $info['filename'];
+            // Determine Key (Base Name)
+            // Note: For parallel matching to work, filenames must match between folders!
+            //       Uses Normalized Key for matching (ignores punctuation/case)
+            $key = $this->normalizeFilename($baseName);
+
+            if (!isset($fileSets[$key])) {
+                $fileSets[$key] = [];
+            }
+            $fileSets[$key][] = $file;
+        }
+
+        if (empty($fileSets)) {
+            throw new Exception("No valid files found in any provided paths.");
+        }
+
+        return $fileSets;
+    }
+
+    /**
+     * Resolve all --path inputs into a flat list of media files.
+     * Shared by the encode workflows and --scan.
+     */
+    private function collectSourceFiles()
+    {
+        $files = [];
         $srcExts = ['mkv','mp4'];
 
         foreach ($this->pathInputs as $inputPath) {
@@ -533,11 +632,9 @@ class BatchEncoder
             $existsFile = is_file($inputPath) || is_file($this->toWinPath($inputPath));
             $existsDir  = is_dir($inputPath)  || is_dir($this->toWinPath($inputPath));
 
-            $foundFiles = [];
-
             if ($existsFile) {
                 echo "Source identified as Single File: $inputPath\n";
-                $foundFiles[] = $inputPath;
+                $files[] = $inputPath;
             } elseif ($existsDir) {
                 // Remove any trailing slashes since ScanDir adds DIRECTORY_SEPARATOR
                 // Pass Windows-style path to the scanner to ensure UNC compatibility
@@ -548,53 +645,54 @@ class BatchEncoder
                 $found = ScanDir::scan($scanPath, $srcExts, $this->recursive);
 
                 // ScanDir might return mixed slashes depending on OS; unify them here for safety.
-                $foundFiles = array_map(fn($p) => $this->sanitizePath($p, false), $found);
+                foreach (array_map(fn($p) => $this->sanitizePath($p, false), $found) as $file) {
+                    $files[] = $file;
+                }
             } else {
                 echo "Warning: Path not found: $inputPath\n";
-                continue;
-            }
-
-            // Grouping Logic
-            foreach ($foundFiles as $file) {
-                // Skip-Size Filter: exclude files smaller than the user-defined limit
-                if ($this->skipSizeBytes > 0) {
-                    $size = $this->getFileSize($file);
-                    if ($size !== false && $size < $this->skipSizeBytes) {
-                        // Companion flags rescue the file: scripts are still generated,
-                        // but one stream is passed through from the source instead of encoded.
-                        if ($this->vidOnly || $this->audOnly) {
-                            $this->skipMatchedPaths[$file] = true;
-                            $mode = $this->vidOnly
-                                ? 'rescued (vid-only: video encode skipped, final mux keeps source video)'
-                                : 'rescued (aud-only: audio encode skipped, final mux keeps source audio)';
-                            echo "  [Skip-Size]: " . basename($file) . " (" . $this->humanSize($size)
-                                . " < " . $this->humanSize($this->skipSizeBytes) . ") - $mode\n";
-                        } else {
-                            echo "  [Skip-Size]: " . basename($file) . " (" . $this->humanSize($size)
-                                . " < " . $this->humanSize($this->skipSizeBytes) . ") - skipped\n";
-                            continue;
-                        }
-                    }
-                }
-                $info = pathinfo($file);
-                $baseName = $info['filename'];
-                // Determine Key (Base Name)
-                // Note: For parallel matching to work, filenames must match between folders!
-                //       Uses Normalized Key for matching (ignores punctuation/case)
-                $key = $this->normalizeFilename($baseName);
-
-                if (!isset($fileSets[$key])) {
-                    $fileSets[$key] = [];
-                }
-                $fileSets[$key][] = $file;
             }
         }
 
-        if (empty($fileSets)) {
+        return $files;
+    }
+
+    /**
+     * --scan[=res]: report each media file's name, size, and resolution.
+     */
+    private function runScan()
+    {
+        $files = $this->collectSourceFiles();
+
+        if (empty($files)) {
             throw new Exception("No valid files found in any provided paths.");
         }
 
-        return $fileSets;
+        // Stable report order across multiple --path inputs (and no duplicates
+        // when the same path is supplied twice).
+        $files = array_values(array_unique($files));
+        usort($files, 'strnatcasecmp');
+
+        echo "\n";
+        foreach ($files as $file) {
+            $size = $this->getFileSize($file);
+            $sizeText = $size === false ? 'unknown' : $this->humanSize($size);
+
+            try {
+                $info = Probe::videoInfo($file);
+            } catch (Exception $e) {
+                // One unreadable file must not abort the whole report.
+                $info = null;
+            }
+            if ($info === null) {
+                $resText = 'unknown';
+            } elseif ($info['width'] > 0 && $info['height'] > 0) {
+                $resText = $info['width'] . 'x' . $info['height'];
+            } else {
+                $resText = 'no video';
+            }
+
+            echo "  " . basename($file) . " | " . $sizeText . " | " . $resText . "\n";
+        }
     }
 
     /**
@@ -609,6 +707,32 @@ class BatchEncoder
         // Collapse multiple spaces
         $n = trim(preg_replace('/\s+/', ' ', $n));
         return $n;
+    }
+
+    /**
+     * Matches a track language tag against --default-lang.
+     * Accepts exact tags, regional variants (en-US vs en), and a 2-letter
+     * ISO 639-1 code as a prefix of the 3-letter ISO 639-2 form (en -> eng).
+     */
+    private function languageMatches($trackLang, $requested)
+    {
+        $trackLang = strtolower(trim((string) $trackLang));
+        $requested = strtolower(trim((string) $requested));
+
+        if ($trackLang === $requested) {
+            return true;
+        }
+
+        $primary = fn($lang) => preg_split('/[-_]/', $lang)[0];
+        $trackPrimary = $primary($trackLang);
+        $requestedPrimary = $primary($requested);
+
+        if ($trackPrimary === $requestedPrimary) {
+            return true;
+        }
+
+        return (strlen($requestedPrimary) === 2 && str_starts_with($trackPrimary, $requestedPrimary))
+            || (strlen($trackPrimary) === 2 && str_starts_with($requestedPrimary, $trackPrimary));
     }
 
     /**
@@ -820,9 +944,11 @@ class BatchEncoder
             $keepTracks = [];
             if (!empty($this->audioLangs)) {
                 foreach ($probeData['audio_tracks'] as $track) {
-                    $tLang = strtolower($track['lang']);
-                    if (in_array($tLang, $this->audioLangs)) {
-                        $keepTracks[] = $track;
+                    foreach ($this->audioLangs as $wantedLang) {
+                        if ($this->languageMatches($track['lang'], $wantedLang)) {
+                            $keepTracks[] = $track;
+                            break;
+                        }
                     }
                 }
                 if (empty($keepTracks)) {
@@ -1072,7 +1198,12 @@ class BatchEncoder
                     if ($trackOverride !== null) {
                         // Enforce the override on the resolved command so it also applies
                         // to static profiles (e.g. `default`) that ignore dynamic args.
-                        $trackOpts = preg_replace('/-b:a\s+\S+/', '-b:a ' . $trackOverride, $trackOpts, 1);
+                        if (preg_match('/-b:a\s+\S+/', $trackOpts)) {
+                            $trackOpts = preg_replace('/-b:a\s+\S+/', '-b:a ' . $trackOverride, $trackOpts, 1);
+                        } else {
+                            echo "      [Audio-Track]: Warning: override '{$trackOverride}' for Trk {$track['index']}"
+                                . " was ignored (resolved profile has no -b:a).\n";
+                        }
                         $usedTrackBitrates[$track['index']] = true;
                     }
 
@@ -1105,7 +1236,7 @@ class BatchEncoder
                     // The track chosen (or auto-picked) in the default-audio prompt.
                     $isDef = ($track['index'] === $forcedDefaultIndex) ? 1 : 0;
                 } elseif ($defaultLangPending !== "") {
-                    if (strtolower($track['lang']) === $defaultLangPending) {
+                    if ($this->languageMatches($track['lang'], $defaultLangPending)) {
                         $isDef = 1;
                         $defaultLangPending = ""; // Only flag the first matching track per file
                     }

@@ -23,10 +23,10 @@ class Profiles
             } elseif ($value !== false) {
                 // Check if value needs quotes (contains spaces or special chars)
                 // If it's a simple word like uhq or a number like 1600, no quotes.
-                if (preg_match('/^[a-zA-Z0-9._-]+$/', $value)) {
+                if (is_string($value) && preg_match('/^[a-zA-Z0-9._-]+$/', $value)) {
                     $extraStr .= " --{$key} {$value}";
                 } else {
-                    $extraStr .= " --{$key} " . escapeshellarg($value);
+                    $extraStr .= " --{$key} " . escapeshellarg((string) $value);
                 }
             }
         }

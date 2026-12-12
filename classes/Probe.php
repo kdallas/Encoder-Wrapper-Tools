@@ -242,6 +242,122 @@ class Probe
         ];
     }
 
+    /**
+     * Lightweight probe used by --scan: video width/height/codec only.
+     * Prefers mkvmerge's header-only identification (no subtitle decoding,
+     * which avoids decoder noise on files with DVD subtitles); falls back to
+     * ffprobe when mkvmerge cannot read the file.
+     * Returns null only when neither tool can identify the file.
+     */
+    public static function videoInfo($filePath)
+    {
+        $info = self::videoInfoFromMkvmerge($filePath);
+        if ($info !== null) {
+            return $info;
+        }
+
+        return self::videoInfoFromFfprobe($filePath);
+    }
+
+    private static function videoInfoFromMkvmerge($filePath)
+    {
+        $mkvmerge = Config::get('MKV_MRG');
+        if (empty($mkvmerge) || !file_exists($mkvmerge)) {
+            return null;
+        }
+
+        $cmd = sprintf('"%s" -J "%s" %s', $mkvmerge, $filePath, self::stderrRedirect());
+        $data = self::getJsonOutput($cmd);
+        if (!$data || !property_exists($data, 'tracks')) {
+            return null;
+        }
+
+        $sawVideo = false;
+        foreach ($data->tracks as $track) {
+            if (($track->type ?? '') !== 'video') {
+                continue;
+            }
+            $sawVideo = true;
+
+            // Cover art is not listed as a track by mkvmerge, so the first
+            // video track is the real one. Prefer coded pixels over display size.
+            $props = $track->properties ?? null;
+            $dims = $props->pixel_dimensions ?? $props->display_dimensions ?? null;
+            if ($dims !== null && preg_match('/^(\d+)x(\d+)$/', $dims, $m)) {
+                return [
+                    'width'       => intval($m[1]),
+                    'height'      => intval($m[2]),
+                    'video_codec' => $track->codec ?? 'unknown',
+                ];
+            }
+        }
+
+        // A video track without usable dimensions: let ffprobe try.
+        if ($sawVideo) {
+            return null;
+        }
+
+        // A valid container with no video track (e.g. audio-only).
+        return [
+            'width'       => 0,
+            'height'      => 0,
+            'video_codec' => 'unknown',
+        ];
+    }
+
+    private static function videoInfoFromFfprobe($filePath)
+    {
+        $ffprobe = Config::get('FFPROBE');
+
+        // Missing tool: degrade to "unknown" for this file instead of
+        // aborting the whole scan report.
+        if (empty($ffprobe) || !file_exists($ffprobe)) {
+            return null;
+        }
+
+        // -loglevel error keeps subtitle-stream warnings (PGS "unspecified
+        // size") out of the scan output. -select_streams v returns every video
+        // stream so cover art (attached_pic) can be skipped below.
+        $cmd = sprintf(
+            '"%s" -hide_banner -loglevel error -select_streams v -show_entries "stream=width,height,codec_name:stream_disposition=attached_pic" -print_format json -i "%s" %s',
+            $ffprobe,
+            $filePath,
+            self::stderrRedirect(),
+        );
+
+        $data = self::getJsonOutput($cmd);
+        // A failed probe yields {} (no "streams" key); an audio-only file
+        // yields an empty streams array and is a valid result.
+        if (!$data || !property_exists($data, 'streams')) {
+            return null;
+        }
+
+        // Use the first real video stream; MP4 cover art is an attached picture.
+        $stream = null;
+        foreach ($data->streams as $candidate) {
+            if (empty($candidate->disposition->attached_pic)) {
+                $stream = $candidate;
+                break;
+            }
+        }
+
+        return [
+            'width'       => intval($stream->width ?? 0),
+            'height'      => intval($stream->height ?? 0),
+            'video_codec' => $stream->codec_name ?? 'unknown',
+        ];
+    }
+
+    /**
+     * Redirects a probe tool's stderr to the null device. shell_exec() only
+     * captures stdout, so file-level warnings/errors would otherwise land in
+     * the --scan report.
+     */
+    private static function stderrRedirect()
+    {
+        return PHP_OS_FAMILY === 'Windows' ? '2>NUL' : '2>/dev/null';
+    }
+
     private static function getJsonOutput($cmd)
     {
         $rawOutput = shell_exec($cmd);

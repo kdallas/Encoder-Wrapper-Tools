@@ -85,7 +85,9 @@ class ScanDir
             }
             if (self::$recursive) {
                 foreach (self::find_contents($dir . DIRECTORY_SEPARATOR . $value) as $found) {
-                    self::$files[] = $result[] = $found;
+                    // The recursive call already appended $found to self::$files;
+                    // only collect it here for this directory's return value.
+                    $result[] = $found;
                 }
             }
         }

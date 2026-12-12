@@ -94,8 +94,9 @@ Run the application from the terminal using the following syntax:
 | **Argument &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp;** | **Description** |
 | --- | --- |
 | `--path` | **Required.** The source path. Can be used multiple times for multi-source merging. |
-| `--prefix` | **Required.** A unique name for the job batch (names the output `.ps1` files). |
+| `--prefix` | **Required**, except with `--scan`. A unique name for the job batch (names the output `.ps1` files). |
 | `--recursive` | Enables recursive scanning of subdirectories. |
+| `--scan` | Reports media info to stdout instead of generating scripts. `--scan` (or `--scan=res`) lists each file's name, size, and resolution. `--prefix` is not required. Combine with `--recursive` to include subdirectories. Cannot be combined with `--custom-mux`, `--custom-props`, `--skip-size`, `--vid-only`, or `--aud-only`. |
 | `--out-path` | Overrides the work path where intermediate/final media is written (default: `DEFAULT_WRK_PATH` from `.env.yaml`). |
 | `--job-path` | Overrides the directory the generated `.ps1` scripts are written to (default: `DEFAULT_JOB_PATH` from `.env.yaml`). |
 | `--skip-size` | Skips source files smaller than the given size, excluding them from all generated `.ps1` outputs (Format: `500MB` or `1.5GB`; decimal values allowed). MB/GB are treated as binary units (MiB/GiB). Standard workflow only — rejected with `--custom-mux`/`--custom-props`, since those pair files across `--path` inputs and dropping individual files would break the input mapping. |
@@ -115,7 +116,7 @@ Run the application from the terminal using the following syntax:
 | `--bitaud-51` | Overrides target bitrate specifically for 5.1/7.1 channel downmix/encodes (e.g., `--bitaud-51=400k`). |
 | `--bitaud-20` | Overrides target bitrate specifically for stereo/mono channel downmix/encodes (e.g., `--bitaud-20=150k`). |
 | `--audio-track` | Per-track audio override, keyed to the source stream index shown as `Trk n` in the console. A bitrate sets the Opus target (`--audio-track=2:128k`); `copy` forces that track to passthrough regardless of source codec (`--audio-track=1:copy,2:128k`). Accepts comma-separated entries and may be repeated. Takes precedence over `--bitaud-20`, `--bitaud`/`--abitrate`, and the automatic source-derived target. |
-| `--langs` | Comma-separated language codes. Only matching audio tracks are kept and encoded (e.g., `--langs=eng,jpn`). If nothing matches, all tracks are kept with a warning. Default: keep all tracks. |
+| `--langs` | Comma-separated language codes. Only matching audio tracks are kept and encoded (e.g., `--langs=eng,jpn`). Matching is the same as `--default-lang`: case-insensitive, regional variants (`en-US` matches `en`), and 2/3-letter ISO prefixes (`en` matches `eng`). If nothing matches, all tracks are kept with a warning. Default: keep all tracks. |
 | `--default-lang` | Marks the first audio track matching this language as the default track in each output file (e.g., `--default-lang=eng`). In each file, only the first match is flagged. Falls back to the source file's own default flag when unset. Disables the default-audio prompt. |
 | `--prompt-default` | Forces the default-audio prompt even when stdin is not a terminal (e.g. `echo 2 \| ./run.php ... --prompt-default`). Normally the prompt appears automatically only when stdin is a terminal. The chosen track is moved to audio track 1 and flagged default; enter `0` or press Enter to skip. |
 
@@ -209,6 +210,11 @@ This mode allows you to modify file headers (Default flags, Track Names) in-plac
 ## **Example Commands**
 
 **Note:** Assuming your `run.php` is set to executable (`chmod +x run.php`), or substitute the commands with: `php run.php` below.
+
+**Resolution Info Scan (no encode):**
+```sh
+./run.php --path="X:\Movies\1990s" --scan=res --recursive
+```
 
 **Standard High-Quality Recursive Batch:**
 ```sh
